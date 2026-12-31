@@ -25,7 +25,16 @@ jobs:
         run: |
           python3 -m venv .venv
           .venv/bin/pip install -q -r tests/requirements.txt
-          .venv/bin/python -m pytest tests -q
+          .venv/bin/python -m pytest tests -q --ignore tests/test_real_s3.py
+      - name: Tests against a real S3 server
+        if: runner.os == 'Linux'
+        run: |
+          go install github.com/versity/versitygw/cmd/versitygw@v1.12.0
+          mkdir -p "$RUNNER_TEMP/s3/data" "$RUNNER_TEMP/s3/versions"
+          ROOT_ACCESS_KEY=testkey ROOT_SECRET_KEY=testsecret "$(go env GOPATH)/bin/versitygw" --port 127.0.0.1:9200 \
+            posix --versioning-dir "$RUNNER_TEMP/s3/versions" "$RUNNER_TEMP/s3/data" > "$RUNNER_TEMP/s3.log" 2>&1 &
+          for _ in $(seq 50); do curl -s -o /dev/null http://127.0.0.1:9200 && break; sleep 0.2; done
+          VERISLICE_TEST_S3=http://testkey:testsecret@127.0.0.1:9200 .venv/bin/python -m pytest tests/test_real_s3.py -q || { cat "$RUNNER_TEMP/s3.log"; exit 1; }
 
   standalone-demo:
     strategy:

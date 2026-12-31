@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -47,6 +47,8 @@ const FIRST_REQUEST: Duration = Duration::from_secs(15);
 /// Longer than the usual 60 s idle timeout of load balancers, so that they close idle connections first.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(75);
 const DRAIN: Duration = Duration::from_secs(25);
+/// Last second of the year 9999, where HTTP dates end.
+const MAX_HTTP_DATE: u64 = 253_402_300_799;
 /// Receipts per second for requests with a bad token. Without a cap, anyone could fill the audit disk.
 const UNAUTHENTICATED_RECEIPTS_PER_SEC: u64 = 50;
 
@@ -515,6 +517,8 @@ async fn read(st: &Arc<AppState>, who: &Caller, key: &str, method: &Method, head
         let mut b = Response::builder()
             .header("Accept-Ranges", "bytes")
             .header("ETag", &etag)
+            // The AWS CLI refuses to download without one. Sidecars before v3 carry no date, which gives 1970.
+            .header("Last-Modified", httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_secs(vault.sealed_at.min(MAX_HTTP_DATE))))
             .header("Cache-Control", "private")
             .header("X-Verislice-Hash", vault.hash_algo.as_str());
         if method == Method::HEAD {

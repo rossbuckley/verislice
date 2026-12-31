@@ -123,6 +123,11 @@ impl Admission {
         if wait > 0.0 { tokio::time::sleep(Duration::from_secs_f64(wait.min(86_400.0))).await; }
         Ok(())
     }
+
+    /// Bill `bytes` that have already moved.
+    pub fn charge(&self, bytes: usize) {
+        if self.limit.mb_per_sec > 0.0 { self.usage.bytes.charge(self.now(), bytes as f64 / (self.limit.mb_per_sec * 1e6), f64::MAX); }
+    }
 }
 
 impl Drop for Admission {

@@ -200,6 +200,8 @@ def test_boto3_multipart(gateway, storage, owner, w, tmp_path):
     cfg = TransferConfig(multipart_threshold=8 * MB, multipart_chunksize=8 * MB, max_concurrency=6)
     c.upload_file(str(tmp_path / "f"), "b", "dir/m 1", Config=cfg)
     assert storage.objects["b/dir/m 1"] == data
+    age = time.time() - c.head_object(Bucket="b", Key="dir/m 1")["LastModified"].timestamp()
+    assert -2 < age < 60
     c.download_file("b", "dir/m 1", str(tmp_path / "out"), Config=cfg)
     assert (tmp_path / "out").read_bytes() == data
 

@@ -128,13 +128,15 @@ async fn receive(t: &Target<'_>, h: &HeaderMap, slot: &mut Option<Incoming>) -> 
     if hint.lower() > st.max_put as u64 { return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "ENTITY_TOO_LARGE")); }
     let size = hint.exact().map_or(st.max_put, |n| n as usize);
     if let Some(l) = &t.who.lim {
-        if l.pace(size, true).await.is_err() { return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "RATE_LIMITED")); }
+        // Without a Content-Length, wait for earlier traffic only. The bill follows once the size is known.
+        if l.pace(if hint.exact().is_some() { size } else { 0 }, true).await.is_err() { return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "RATE_LIMITED")); }
     }
     // Framed bodies exist twice for a moment while the framing is removed.
     let need = st.upload_memory.acquire(size * (1 + chunked as usize));
     let Ok(memory) = tokio::time::timeout(ADMISSION_WAIT, need).await else { return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "OVERLOADED")) };
 
     let mut body = collect(slot, st.max_put).await?;
+    if let (Some(l), None) = (&t.who.lim, hint.exact()) { l.charge(body.len()); }
     if chunked { body = s3::decode_aws_chunked(body, decoded_len).map_err(|_| refuse(StatusCode::BAD_REQUEST, "BAD_PUT_BODY"))?; }
     let data = body.clone();
     let sha256 = cpu(st, move || sha256_bytes(&data)).await.map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR, "PUT_FAILED"))?;

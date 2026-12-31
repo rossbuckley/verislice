@@ -10,6 +10,7 @@ use std::time::Duration;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::Semaphore;
 use crate::creds::{aws_region, endpoint, CredentialProvider};
 use crate::crypto::{ed25519, from_hex, load_seed_file, parse_public_key, sha256_bytes, to_hex};
 use crate::sigv4;
@@ -18,11 +19,13 @@ use crate::sigv4;
 const SPKI_ED25519: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
 const KMS_MAX_MESSAGE: usize = 4096;
 const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Processes at once. HSMs allow few sessions.
+const EXEC_PARALLEL: usize = 8;
 
 enum Backend {
     Local(Box<ed25519::Signer>),
     Kms(Kms),
-    Exec(PathBuf),
+    Exec(PathBuf, Semaphore),
 }
 
 pub struct OwnerSigner {
@@ -39,7 +42,7 @@ impl OwnerSigner {
             (Backend::Kms(kms), pk)
         } else if let Some(prog) = spec.strip_prefix("exec:") {
             let pk = parse_public_key(&run(Path::new(prog), "pubkey", "").await?)?;
-            (Backend::Exec(prog.into()), pk)
+            (Backend::Exec(prog.into(), Semaphore::new(EXEC_PARALLEL)), pk)
         } else {
             return Ok(Self::local(&load_seed_file(Path::new(spec))?));
         };
@@ -60,7 +63,10 @@ impl OwnerSigner {
         let sig = match &self.backend {
             Backend::Local(s) => return Ok(s.sign(msg)),
             Backend::Kms(k) => k.sign(msg).await.map_err(|e| format!("AWS KMS: {}", e))?,
-            Backend::Exec(p) => from_hex(run(p, "sign", &to_hex(msg)).await?.trim())?,
+            Backend::Exec(p, slots) => {
+                let _slot = slots.acquire().await.expect("never closed");
+                from_hex(run(p, "sign", &to_hex(msg)).await?.trim())?
+            }
         };
         let sig: [u8; 64] = sig.try_into().map_err(|_| "the signer returned something other than a 64-byte signature")?;
         // Finding out here costs microseconds. Finding out from readers means an unreadable object.
