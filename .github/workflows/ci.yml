@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-verify:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile zero-dependency binary
+        run: |
+          rustc --edition=2021 -O -C strip=symbols verislice.rs -o verislice
+          ls -lh verislice
+          ./verislice selftest
+      - name: Run live Hugging Face DuckDB proof (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m pip install -q duckdb
+          python3 demos/duckdb_robotics.py

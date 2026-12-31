@@ -1,0 +1,16 @@
+[package]
+name = "verislice"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Zero-copy, cryptographically verified sub-object streaming for Parquet and SafeTensors"
+
+[[bin]]
+name = "verislice"
+path = "verislice.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+strip = true

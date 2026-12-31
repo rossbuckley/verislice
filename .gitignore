@@ -1,5 +1,7 @@
 verislice
+target/
 *.vslice
+!demos/berkeley.vslice
 *.parquet
 *.safetensors
 verislice_audit.jsonl
