@@ -4,6 +4,9 @@ target/
 !demos/berkeley.vslice
 *.parquet
 *.safetensors
-verislice_audit.jsonl
+verislice_audit.jsonl*
+verislice_revoked.txt
+*.key
+.pytest_cache/
 __pycache__/
 .DS_Store

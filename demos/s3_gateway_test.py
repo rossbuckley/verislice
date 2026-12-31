@@ -4,7 +4,7 @@ import json, subprocess, time, urllib.request
 import duckdb
 
 HF_URL = "https://huggingface.co/datasets/lerobot/berkeley_gnm_recon/resolve/e2c7e12605d586ebceb85b363cb04e4a742372ca/data/chunk-000/file-000.parquet"
-proc = subprocess.Popen(["./target/release/verislice", "serve-remote", "demos/berkeley.vslice", HF_URL, "8789"])
+proc = subprocess.Popen(["./target/release/verislice", "serve-remote", "demos/berkeley.vslice", HF_URL, "8789", "--demo"])
 
 def api(path):
     with urllib.request.urlopen(f"http://127.0.0.1:8789{path}", timeout=30) as r:

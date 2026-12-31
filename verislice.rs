@@ -1,4 +1,9 @@
 //! verislice - Zero-Dependency Remote Sidecar-Only Verifiable Sub-Object Proxy
+//!
+//! DEMO ONLY. This single file exists so the idea can be read and reproduced in a minute. It trusts public demo
+//! keys, lets anyone who can reach it mint and revoke tokens, and handles one request per thread. The gateway
+//! for real data is the Cargo crate in `src/`.
+//!
 //!   - `selftest` : verifies built-in RFC 8032 Ed25519 implementation
 //!   - `seal <in.parquet> <out.vslice>` : creates Ed25519-signed 64 KiB Parquet sidecar
 //!   - `seal-safetensors <in.safetensors> <out.vslice> [chunk_kb]` : creates SafeTensors sidecar
@@ -637,6 +642,12 @@ fn col_is_allowed(leaf_col: &str, allowed: &[String]) -> bool {
     })
 }
 
+/// Bytes that belong to no column fail closed: gaps and page indexes repeat values of every column.
+fn leaf_visible(l: &LeafMeta, allowed: &[String]) -> bool {
+    if l.rg >= 0 { return col_is_allowed(&l.column, allowed); }
+    matches!(l.column.as_str(), "__PARQUET_MAGIC__" | "__PARQUET_FOOTER__" | "__SAFETENSORS_HEADER__") || allowed.iter().any(|a| a == "*")
+}
+
 fn scrub_parquet_footer_leaf(raw_footer_leaf: &[u8], allowed: &[String]) -> Result<(Vec<u8>, usize), String> {
     if allowed.iter().any(|a| a == "*") || raw_footer_leaf.len() < 8 {
         return Ok((raw_footer_leaf.to_vec(), 0));
@@ -666,18 +677,15 @@ fn scrub_parquet_footer_leaf(raw_footer_leaf: &[u8], allowed: &[String]) -> Resu
                 for _ in 0..n_c {
                     let cs = r2.pos; r2.skip_elem(cet)?; let cc_b = &rval[cs..r2.pos];
                     let cname = extract_col_name_from_chunk(cc_b)?;
-                    if col_is_allowed(&cname, allowed) {
-                        cout.extend_from_slice(cc_b);
-                    } else {
-                        let new_cc = filter_struct_fields(cc_b, &[6, 7], |cfid, cft, cval| {
-                            if cfid == 3 && cft == 12 {
-                                filter_struct_fields(cval, &[8, 12, 14, 15, 16, 17], |_, _, v| Ok(v.to_vec()))
-                            } else {
-                                Ok(cval.to_vec())
-                            }
-                        })?;
-                        cout.extend_from_slice(&new_cc);
-                    }
+                    let meta_drop: &[i16] = if col_is_allowed(&cname, allowed) { &[14, 15] } else { &[8, 12, 14, 15, 16, 17] };
+                    let new_cc = filter_struct_fields(cc_b, &[4, 5, 6, 7], |cfid, cft, cval| {
+                        if cfid == 3 && cft == 12 {
+                            filter_struct_fields(cval, meta_drop, |_, _, v| Ok(v.to_vec()))
+                        } else {
+                            Ok(cval.to_vec())
+                        }
+                    })?;
+                    cout.extend_from_slice(&new_cc);
                 }
                 Ok(cout)
             })?;
@@ -1069,6 +1077,15 @@ fn verify_capability_token(token: &str, owner_pk: &[u8; 32], expected_root_hex: 
     })
 }
 
+/// Token ids in refused requests are whatever the client sent, so they must not be able to break a log line.
+fn json_escape(s: &str) -> String {
+    s.chars().map(|c| match c {
+        '"' | '\\' => format!("\\{}", c),
+        c if c.is_control() => format!("\\u{:04x}", c as u32),
+        c => c.to_string(),
+    }).collect()
+}
+
 struct SignedAuditLedger { path: PathBuf, seq: u64, prev_hash: [u8; 32], proxy_seed: [u8; 32] }
 impl SignedAuditLedger {
     fn new_fresh(path: PathBuf, proxy_seed: [u8; 32]) -> Self {
@@ -1081,10 +1098,10 @@ impl SignedAuditLedger {
         footer_scrubbed: usize, verify_us: f64, root: &[u8; 32],
     ) {
         let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
-        let fmt = |xs: &[String]| xs.iter().map(|c| format!("\"{}\"", c)).collect::<Vec<_>>().join(",");
+        let fmt = |xs: &[String]| xs.iter().map(|c| format!("\"{}\"", json_escape(c))).collect::<Vec<_>>().join(",");
         let payload = format!(
             "{{\"seq\":{},\"ts_ms\":{},\"prev_hash\":\"{}\",\"token_id\":\"{}\",\"verdict\":\"{}\",\"columns\":[{}],\"redacted\":[{}],\"req_range\":[{},{}],\"bytes_forwarded\":{},\"remote_bytes_fetched\":{},\"footer_stats_scrubbed_bytes\":{},\"verify_us\":{:.1},\"root\":\"{}\"",
-            self.seq, ts_ms, to_hex(&self.prev_hash), token_id, verdict,
+            self.seq, ts_ms, to_hex(&self.prev_hash), json_escape(token_id), verdict,
             fmt(columns), fmt(redacted), req_s, req_e, bytes_fwd, bytes_remote, footer_scrubbed, verify_us, to_hex(root),
         );
         let rh = sha256_bytes(payload.as_bytes());
@@ -1419,7 +1436,7 @@ fn main() {
                         let mut has_permitted = false;
                         let mut forbidden_cols = Vec::new();
                         for l in &covering {
-                            if l.rg < 0 || col_is_allowed(&l.column, &cap.allowed_cols) {
+                            if leaf_visible(l, &cap.allowed_cols) {
                                 has_permitted = true;
                             } else {
                                 let t = format!("rg{}:{}", l.rg, l.column);
@@ -1447,7 +1464,7 @@ fn main() {
                         let mut idx = 0;
                         while idx < covering.len() {
                             let l = covering[idx];
-                            if l.rg >= 0 && !col_is_allowed(&l.column, &cap.allowed_cols) {
+                            if !leaf_visible(l, &cap.allowed_cols) {
                                 let sl_s = req_s.max(l.abs_start) - l.abs_start;
                                 let sl_e = req_e.min(l.abs_end) - l.abs_start;
                                 out_bytes.resize(out_bytes.len() + (sl_e - sl_s), 0u8);
@@ -1459,7 +1476,7 @@ fn main() {
                             }
 
                             let run_start = idx;
-                            while idx < covering.len() && (covering[idx].rg < 0 || col_is_allowed(&covering[idx].column, &cap.allowed_cols)) {
+                            while idx < covering.len() && leaf_visible(covering[idx], &cap.allowed_cols) {
                                 idx += 1;
                             }
                             let run = &covering[run_start..idx];

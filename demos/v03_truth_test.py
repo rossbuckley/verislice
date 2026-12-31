@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory() as sc_dir:
     env = os.environ.copy()
     env["VERISLICE_SIDECAR_DIR"] = sc_dir
     env["VERISLICE_CACHE_MB"] = "16"
-    proc = subprocess.Popen(["./target/release/verislice", "serve-s3", HF_BASE, "8793"], env=env)
+    proc = subprocess.Popen(["./target/release/verislice", "serve-s3", HF_BASE, "8793", "--demo"], env=env)
     time.sleep(0.4)
 
     try:
