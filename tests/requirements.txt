@@ -1,0 +1,7 @@
+pytest
+boto3
+cryptography
+duckdb
+numpy
+pyarrow
+safetensors

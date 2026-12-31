@@ -112,16 +112,28 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.check_output([BIN, "keygen", str(rogue_key)], text=True)
 
     s3_srv = start_mock_s3(s3_root, 8799)
-    ingest = subprocess.Popen([BIN, "serve-s3", "http://127.0.0.1:8799", "8795", "--owner-pk", owner_pk, "--sealer-key", str(owner_key)])
-    reader = subprocess.Popen([BIN, "serve-s3", "http://127.0.0.1:8799", "8794", "--owner-pk", owner_pk])
+    def gateway(name, port, *flags):
+        # Each process owns its audit log and signing key; revocations are shared.
+        return subprocess.Popen([
+            BIN, "serve-s3", "http://127.0.0.1:8799", port, "--owner-pk", owner_pk, "--admin-token", "demo-admin",
+            "--audit-log", str(tmp_p / f"{name}.jsonl"), "--revocation-file", str(tmp_p / "revoked.txt"), *flags,
+        ])
+
+    def mint(*flags):
+        out = subprocess.check_output([BIN, "mint", "--key-file", str(owner_key), "--scope", "prefix:robotics/chunk-000/", *flags], text=True)
+        return json.loads(out)["token"]
+
+    ingest = gateway("ingest", "8795", "--sealer-key", str(owner_key))
+    reader = gateway("reader", "8794")
+    write_tok = mint("--perms", "w")
 
     try:
         r_info = wait_ready(8794)
         wait_ready(8795)
         assert r_info["zero_secrets"] is True and r_info["write_sealing"] is False
 
-        for method, path, expected_verdict in [("GET", "/__mint", "CONTROL_PLANE_DISABLED"), ("PUT", "/robotics/x.parquet", "WRITE_SEALING_DISABLED")]:
-            req = urllib.request.Request(f"http://127.0.0.1:8794{path}", method=method, data=(b"x" if method == "PUT" else None))
+        for method, path, expected_verdict in [("GET", "/__mint", "CONTROL_PLANE_DISABLED"), ("PUT", "/robotics/chunk-000/x.parquet", "WRITE_SEALING_DISABLED")]:
+            req = urllib.request.Request(f"http://127.0.0.1:8794{path}", method=method, data=(b"x" if method == "PUT" else None), headers={"x-amz-security-token": write_tok})
             try:
                 urllib.request.urlopen(req, timeout=10)
                 raise RuntimeError(f"{method} {path} should have returned 403!")
@@ -131,7 +143,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
         for name in ["shard-001.parquet", "shard-002.parquet"]:
             t0 = time.perf_counter()
-            req = urllib.request.Request(f"http://127.0.0.1:8795/robotics/chunk-000/{name}", data=RAW_PQ, method="PUT")
+            req = urllib.request.Request(f"http://127.0.0.1:8795/robotics/chunk-000/{name}", data=RAW_PQ, method="PUT", headers={"x-amz-security-token": write_tok})
             with urllib.request.urlopen(req, timeout=30) as resp:
                 assert resp.status == 200 and resp.headers.get("X-Verislice-Sealed") == "true"
                 root_hex = resp.headers.get("X-Verislice-Root")
@@ -140,11 +152,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (s3_root / "robotics/chunk-000/shard-001.parquet.vslice").is_file()
         assert (s3_root / "robotics/chunk-000/shard-002.parquet.vslice").is_file()
 
-        mint_out = json.loads(subprocess.check_output([
-            BIN, "mint", "--key-file", str(owner_key),
-            "--scope", "prefix:robotics/chunk-000/", "--cols", "timestamp,episode_index", "--ttl", "600"
-        ], text=True))
-        tok = mint_out["token"]
+        tok = mint("--cols", "timestamp,episode_index", "--ttl", "600")
 
         con = duckdb.connect()
         con.execute("INSTALL httpfs; LOAD httpfs;")
@@ -185,10 +193,11 @@ with tempfile.TemporaryDirectory() as tmp:
             assert e.code == 403 and e.headers.get("X-Verislice-Verdict") == "UNTRUSTED_OWNER_PK"
         print("GATE 5 PASS: Rogue-signed sidecar killed at wire (HTTP 403 UNTRUSTED_OWNER_PK)")
 
-        with urllib.request.urlopen("http://127.0.0.1:8794/__stats") as r:
+        stats_req = urllib.request.Request("http://127.0.0.1:8794/__stats", headers={"Authorization": "Bearer demo-admin"})
+        with urllib.request.urlopen(stats_req) as r:
             st = json.loads(r.read().decode())
         print(f"READ GATEWAY STATS: list_v2_calls={st['list_v2_calls']} | untrusted_owner_blocks={st['untrusted_owner_blocks']} | cache_entries={st['cache_entries']}")
     finally:
         ingest.terminate(); reader.terminate()
-        ingest.wait(timeout=5); reader.wait(timeout=5)
+        ingest.wait(timeout=30); reader.wait(timeout=30)
         s3_srv.shutdown()
