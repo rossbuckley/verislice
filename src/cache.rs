@@ -2,41 +2,62 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use bytes::Bytes;
 use crate::sidecar::{SidecarError, SidecarVault};
 
+/// A verified sidecar, and how to find out cheaply whether storage still has the same one.
+pub struct Cached {
+    pub vault: Arc<SidecarVault>,
+    pub etag: Option<String>,
+    checked: Instant,
+}
+
+impl Cached {
+    pub fn new(vault: Arc<SidecarVault>, etag: Option<String>) -> Self {
+        Self { vault, etag, checked: Instant::now() }
+    }
+}
+
 pub struct SidecarCache {
-    inner: moka::future::Cache<String, Arc<SidecarVault>>,
+    inner: moka::future::Cache<String, Arc<Cached>>,
     max_bytes: u64,
+    ttl: Duration,
 }
 
 impl SidecarCache {
-    /// Entries live at most `ttl`, so a re-seal done through another replica is picked up without a restart.
+    /// Entries are used for `ttl` and then checked against storage. With zero, every request checks.
     pub fn new(max_bytes: u64, ttl: Duration) -> Self {
         let inner = moka::future::Cache::builder()
             .max_capacity(max_bytes)
-            .weigher(|k: &String, v: &Arc<SidecarVault>| (k.len() + v.approx_bytes()).min(u32::MAX as usize) as u32)
-            .time_to_live(ttl)
+            .weigher(|k: &String, c: &Arc<Cached>| (k.len() + c.vault.approx_bytes()).min(u32::MAX as usize) as u32)
+            .time_to_idle(Duration::from_secs(3600))
             .build();
-        Self { inner, max_bytes }
+        Self { inner, max_bytes, ttl }
     }
 
-    /// Concurrent misses on one key share a single load.
-    pub async fn get_or_load<Fut>(&self, key: &str, load: Fut) -> Result<Arc<SidecarVault>, SidecarError>
+    /// `load` gets the entry that is due for a check, if there is one, and may confirm it instead of loading
+    /// anew. Concurrent requests for one key share a single load.
+    pub async fn get_or_load<Fut>(&self, key: &str, load: impl FnOnce(Option<Arc<Cached>>) -> Fut) -> Result<Arc<SidecarVault>, SidecarError>
     where
-        Fut: Future<Output = Result<SidecarVault, SidecarError>>,
+        Fut: Future<Output = Result<Cached, SidecarError>>,
     {
-        self.inner.try_get_with_by_ref(key, async move { load.await.map(Arc::new) }).await.map_err(|e| (*e).clone())
+        let old = self.inner.get(key).await;
+        if let Some(c) = &old {
+            if c.checked.elapsed() < self.ttl { return Ok(Arc::clone(&c.vault)); }
+            self.invalidate_if(key, &c.vault).await;
+        }
+        let c = self.inner.try_get_with_by_ref(key, async move { load(old).await.map(Arc::new) }).await.map_err(|e| (*e).clone())?;
+        Ok(Arc::clone(&c.vault))
     }
 
-    pub async fn insert(&self, key: &str, vault: Arc<SidecarVault>) {
-        self.inner.insert(key.to_string(), vault).await;
+    pub async fn insert(&self, key: &str, entry: Cached) {
+        self.inner.insert(key.to_string(), Arc::new(entry)).await;
     }
 
     /// Drop `key` only if it still holds `stale`, so a crowd of failing readers causes one reload, not many.
     pub async fn invalidate_if(&self, key: &str, stale: &Arc<SidecarVault>) {
-        if self.inner.get(key).await.is_some_and(|cur| Arc::ptr_eq(&cur, stale)) {
+        if self.inner.get(key).await.is_some_and(|cur| Arc::ptr_eq(&cur.vault, stale)) {
             self.inner.invalidate(key).await;
         }
     }

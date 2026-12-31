@@ -11,8 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
-use crate::crypto::{ed25519, from_hex, hash_subleaf, merkle_root, sha256_bytes, to_hex, HashAlgo};
+use bytes::Bytes;
+use crate::crypto::{ed25519, from_hex, hash_subleaf, merkle_root, sha256_bytes, to_hex, HashAlgo, LeafHasher};
 use crate::parquet::{parse_safetensors_entries, LeafMeta, ThriftReader, FOOTER_LABEL, MAGIC_LABEL, ST_HEADER_LABEL};
+use crate::signer::OwnerSigner;
 use crate::token::now_secs;
 
 pub const SUB_CHUNK_SIZE: usize = 65_536;
@@ -45,6 +47,9 @@ pub struct SidecarVault {
     pub root_sig: [u8; 64],
     /// `bucket/key` this seal is valid for, if the owner named one.
     pub object: Option<String>,
+    /// Which stored version of the object this seal describes, if the bucket keeps versions. Not signed: it
+    /// only says where to look, and bytes found in the wrong place do not match the hashes.
+    pub version_id: Option<String>,
     pub sealed_at: u64,
     /// True when the owner's signature covers every leaf's label and boundaries (format v3).
     ///
@@ -89,9 +94,10 @@ impl SidecarVault {
         )
     }
 
-    fn sign(&mut self, owner: &ed25519::Signer) {
+    pub async fn sign(&mut self, owner: &OwnerSigner) -> Result<(), String> {
         self.owner_pk = owner.public_key();
-        self.root_sig = owner.sign(self.sign_msg().as_bytes());
+        self.root_sig = owner.sign(self.sign_msg().as_bytes()).await?;
+        Ok(())
     }
 
     /// Serialise in the current format, v3. Older formats are read but never written.
@@ -99,6 +105,7 @@ impl SidecarVault {
         let mut out = String::with_capacity(self.leaves_meta.len() * 120 + 512);
         let _ = writeln!(out, "v=3\nhash={}\nfile_size={}\nsealed_at={}", self.hash_algo.as_str(), self.file_size, self.sealed_at);
         if let Some(o) = &self.object { let _ = writeln!(out, "object={}", escape(o)); }
+        if let Some(v) = &self.version_id { let _ = writeln!(out, "version_id={}", escape(v)); }
         let _ = writeln!(out, "root={}\nowner_pk={}\nroot_sig={}", to_hex(&self.root), to_hex(&self.owner_pk), to_hex(&self.root_sig));
         for (i, (m, h)) in self.leaves_meta.iter().zip(&self.leaf_hashes).enumerate() {
             let _ = writeln!(out, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", i, m.rg, m.sub_idx, m.phys_type, escape(&m.column), m.abs_start, m.abs_end, to_hex(h));
@@ -166,13 +173,48 @@ fn parallel_hash_leaves(algo: HashAlgo, data: &[u8], leaves_meta: &[LeafMeta]) -
     })
 }
 
-fn parquet_leaves(data: &[u8]) -> Result<Vec<LeafMeta>, String> {
-    let file_size = data.len();
-    let footer_len = u32::from_le_bytes(data[file_size - 8..file_size - 4].try_into().unwrap()) as usize;
-    if footer_len + 12 > file_size { return Err("Corrupt Parquet footer length".into()); }
-    let footer_start = file_size - 8 - footer_len;
+/// What has to be known about a file before it can be cut into leaves.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// Needs the bytes from this offset to the end of the file.
+    Parquet { footer_start: usize },
+    /// Needs the first this many bytes.
+    SafeTensors { header_end: usize },
+}
 
-    let mut chunks = ThriftReader::new(&data[footer_start..file_size - 8]).parse_file_metadata()?;
+impl Shape {
+    /// Decide from the first and last bytes, at least 12 of each unless the file is shorter.
+    pub fn detect(size: usize, head: &[u8], tail: &[u8]) -> Result<Self, String> {
+        if size >= 12 && head.starts_with(b"PAR1") && tail.len() >= 8 && tail.ends_with(b"PAR1") {
+            let len = u32::from_le_bytes(tail[tail.len() - 8..tail.len() - 4].try_into().unwrap()) as usize;
+            if len + 12 > size { return Err("Corrupt Parquet footer length".into()); }
+            return Ok(Self::Parquet { footer_start: size - 8 - len });
+        }
+        let not_ours = "Not a Parquet or SafeTensors file";
+        if size < 10 { return Err(not_ours.into()); }
+        let header_len = u64::from_le_bytes(head.get(..8).ok_or(not_ours)?.try_into().unwrap());
+        let header_end = usize::try_from(header_len).ok().and_then(|n| n.checked_add(8)).filter(|&n| n <= size).ok_or(not_ours)?;
+        Ok(Self::SafeTensors { header_end })
+    }
+
+    /// Cut the file into leaves. `meta` is the part of the file that this shape asks for.
+    pub fn leaves(&self, size: usize, meta: &[u8], st_chunk: usize) -> Result<Vec<LeafMeta>, String> {
+        match *self {
+            Self::Parquet { footer_start } => parquet_leaves(size, footer_start, meta),
+            Self::SafeTensors { header_end } => safetensors_leaves(size, header_end, meta, st_chunk),
+        }
+    }
+
+    pub fn meta_range(&self, size: usize) -> std::ops::Range<usize> {
+        match *self {
+            Self::Parquet { footer_start } => footer_start..size,
+            Self::SafeTensors { header_end } => 0..header_end,
+        }
+    }
+}
+
+fn parquet_leaves(file_size: usize, footer_start: usize, footer: &[u8]) -> Result<Vec<LeafMeta>, String> {
+    let mut chunks = ThriftReader::new(&footer[..footer.len() - 8]).parse_file_metadata()?;
     chunks.sort_by_key(|c| (c.abs_start, c.abs_end));
 
     let mut leaves = Vec::new();
@@ -193,17 +235,11 @@ fn parquet_leaves(data: &[u8]) -> Result<Vec<LeafMeta>, String> {
     Ok(leaves)
 }
 
-fn safetensors_leaves(data: &[u8], chunk_sz: usize) -> Result<Vec<LeafMeta>, String> {
-    let file_size = data.len();
-    if file_size < 10 || chunk_sz == 0 { return Err("Not a Parquet or SafeTensors file".into()); }
-    let header_len = u64::from_le_bytes(data[0..8].try_into().unwrap());
-    let data_start = usize::try_from(header_len).ok().and_then(|n| n.checked_add(8)).filter(|&n| n <= file_size)
-        .ok_or("Not a Parquet or SafeTensors file")?;
-
+fn safetensors_leaves(file_size: usize, data_start: usize, header: &[u8], chunk_sz: usize) -> Result<Vec<LeafMeta>, String> {
     let mut leaves = Vec::new();
     push_subchunked(&mut leaves, -1, ST_HEADER_LABEL, -1, 0, data_start, usize::MAX);
     let mut cur = data_start;
-    for (s, e, name) in parse_safetensors_entries(&data[8..data_start], data_start, file_size)? {
+    for (s, e, name) in parse_safetensors_entries(&header[8..], data_start, file_size)? {
         if s == e { continue; }
         if s < cur { return Err(format!("Tensor {:?} overlaps another tensor", name)); }
         push_subchunked(&mut leaves, -1, "__SAFETENSORS_GAP__", -1, cur, s, chunk_sz);
@@ -214,16 +250,10 @@ fn safetensors_leaves(data: &[u8], chunk_sz: usize) -> Result<Vec<LeafMeta>, Str
     Ok(leaves)
 }
 
-fn is_parquet(data: &[u8]) -> bool {
-    data.len() >= 12 && &data[..4] == b"PAR1" && &data[data.len() - 4..] == b"PAR1"
-}
-
-/// Seal Parquet or SafeTensors bytes. `object` binds the seal to one `bucket/key`.
-pub fn seal_bytes(data: &[u8], owner_seed: &[u8; 32], st_chunk: usize, algo: HashAlgo, object: Option<String>) -> Result<SidecarVault, String> {
-    let leaves_meta = if is_parquet(data) { parquet_leaves(data)? } else { safetensors_leaves(data, st_chunk)? };
-    let leaf_hashes = parallel_hash_leaves(algo, data, &leaves_meta);
-    let mut vault = SidecarVault {
-        file_size: data.len(),
+/// Everything about a new seal but the signature. `object` binds it to one `bucket/key`.
+pub fn assemble(file_size: usize, algo: HashAlgo, leaves_meta: Vec<LeafMeta>, leaf_hashes: Vec<[u8; 32]>, object: Option<String>) -> Result<SidecarVault, String> {
+    Ok(SidecarVault {
+        file_size,
         hash_algo: algo,
         root: merkle_root(algo, &leaf_hashes).ok_or("Nothing to seal")?,
         leaves_meta,
@@ -231,11 +261,52 @@ pub fn seal_bytes(data: &[u8], owner_seed: &[u8; 32], st_chunk: usize, algo: Has
         owner_pk: [0; 32],
         root_sig: [0; 64],
         object,
+        version_id: None,
         sealed_at: now_secs(),
         labels_signed: true,
-    };
-    vault.sign(&ed25519::Signer::new(owner_seed));
-    Ok(vault)
+    })
+}
+
+/// Hash Parquet or SafeTensors bytes that are at hand as a whole.
+pub fn hash_bytes(data: &[u8], st_chunk: usize, algo: HashAlgo, object: Option<String>) -> Result<SidecarVault, String> {
+    let shape = Shape::detect(data.len(), data, data)?;
+    let leaves = shape.leaves(data.len(), &data[shape.meta_range(data.len())], st_chunk)?;
+    let hashes = parallel_hash_leaves(algo, data, &leaves);
+    assemble(data.len(), algo, leaves, hashes, object)
+}
+
+#[cfg(test)]
+pub fn seal_bytes(data: &[u8], owner_seed: &[u8; 32], st_chunk: usize, algo: HashAlgo, object: Option<String>) -> Result<SidecarVault, String> {
+    let mut v = hash_bytes(data, st_chunk, algo, object)?;
+    v.owner_pk = ed25519::pubkey(owner_seed);
+    v.root_sig = ed25519::sign(owner_seed, v.sign_msg().as_bytes());
+    Ok(v)
+}
+
+/// Hashes the leaves of a file whose bytes arrive in order, in pieces of any size.
+pub struct LeafStream {
+    algo: HashAlgo,
+    pub leaves: Vec<LeafMeta>,
+    pub hashes: Vec<[u8; 32]>,
+    current: Option<LeafHasher>,
+    pos: usize,
+}
+
+impl LeafStream {
+    pub fn new(algo: HashAlgo, leaves: Vec<LeafMeta>) -> Self {
+        Self { algo, hashes: Vec::with_capacity(leaves.len()), leaves, current: None, pos: 0 }
+    }
+
+    pub fn feed(&mut self, mut data: &[u8]) {
+        while let (false, Some(m)) = (data.is_empty(), self.leaves.get(self.hashes.len())) {
+            let h = self.current.get_or_insert_with(|| LeafHasher::new(self.algo, m));
+            let (now, later) = data.split_at(data.len().min(m.abs_end - self.pos));
+            h.update(now);
+            self.pos += now.len();
+            data = later;
+            if self.pos == m.abs_end { self.hashes.push(self.current.take().expect("set above").finish()); }
+        }
+    }
 }
 
 /// Write through a temporary file, so readers and crashes only ever see a complete sidecar.
@@ -252,12 +323,13 @@ pub fn write_atomic(dst: &Path, text: &[u8]) -> Result<(), String> {
     run().map_err(|e| { let _ = fs::remove_file(&tmp); format!("write {}: {}", dst.display(), e) })
 }
 
-pub fn seal_file(src: &Path, sidecar_path: &Path, owner_seed: &[u8; 32], st_chunk: usize, algo: HashAlgo, object: Option<String>) -> Result<(), String> {
+pub async fn seal_file(src: &Path, sidecar_path: &Path, owner: &OwnerSigner, st_chunk: usize, algo: HashAlgo, object: Option<String>) -> Result<(), String> {
     let file = File::open(src).map_err(|e| format!("open {}: {}", src.display(), e))?;
     let mmap = Mmap::from_file(&file).map_err(|e| format!("map {}: {}", src.display(), e))?;
     let t0 = Instant::now();
-    let vault = seal_bytes(mmap.as_slice(), owner_seed, st_chunk, algo, object)?;
+    let mut vault = hash_bytes(mmap.as_slice(), st_chunk, algo, object)?;
     let secs = t0.elapsed().as_secs_f64();
+    vault.sign(owner).await?;
     let text = vault.to_text();
     write_atomic(sidecar_path, text.as_bytes())?;
     println!(
@@ -293,6 +365,23 @@ impl std::fmt::Display for SidecarError {
             Self::Rejected(e) => write!(f, "sidecar rejected: {}", e),
         }
     }
+}
+
+/// Contents and a change marker of a local sidecar, or None if it still carries the marker `seen`.
+#[allow(clippy::type_complexity)]
+pub fn read_sidecar(path: &Path, seen: Option<&str>) -> Result<Option<(Bytes, Option<String>)>, SidecarError> {
+    use std::os::unix::fs::MetadataExt;
+    let run = || -> io::Result<_> {
+        let mut f = File::open(path)?;
+        let m = f.metadata()?;
+        // Sidecars are replaced by renaming, so a new one also has a new inode.
+        let mark = format!("{}-{}-{}.{}", m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+        if seen == Some(mark.as_str()) { return Ok(None); }
+        let mut raw = Vec::with_capacity(m.len() as usize);
+        f.read_to_end(&mut raw)?;
+        Ok(Some((raw.into(), Some(mark))))
+    };
+    run().map_err(|e| if e.kind() == io::ErrorKind::NotFound { SidecarError::NotFound } else { SidecarError::Unavailable(e.to_string()) })
 }
 
 pub fn load_sidecar(path: &Path, owners: &[[u8; 32]]) -> Result<SidecarVault, SidecarError> {
@@ -359,6 +448,7 @@ pub fn parse_sidecar(text: &str, owners: &[[u8; 32]]) -> Result<SidecarVault, Si
         owner_pk: arr(get("owner_pk"), "owner_pk")?,
         root_sig: arr(get("root_sig"), "root_sig")?,
         object: if labels_signed { get("object").map(unescape).transpose()? } else { None },
+        version_id: if labels_signed { get("version_id").map(unescape).transpose()? } else { None },
         sealed_at: if labels_signed { num(get("sealed_at"), "sealed_at")? } else { 0 },
         labels_signed,
         leaves_meta,
@@ -429,6 +519,27 @@ mod tests {
     fn v1_sidecars_still_load_but_labels_are_not_trusted() {
         let v = parse_sidecar(include_str!("../demos/berkeley.vslice"), &[crate::demo_owner_pk()]).unwrap();
         assert_eq!((v.file_size, v.labels_signed, v.object.is_none()), (22_228_467, false, true));
+    }
+
+    #[test]
+    fn streamed_hashes_match_whatever_the_piece_size() {
+        let data = tensors();
+        for algo in [HashAlgo::Sha256, HashAlgo::Blake3] {
+            let v = hash_bytes(&data, 64, algo, None).unwrap();
+            for n in [1, 7, 64, 100, 1000] {
+                let mut s = LeafStream::new(algo, v.leaves_meta.clone());
+                data.chunks(n).for_each(|c| s.feed(c));
+                assert_eq!(s.hashes, v.leaf_hashes, "{n}");
+            }
+        }
+    }
+
+    #[test]
+    fn version_ids_are_a_hint_outside_the_signature() {
+        let mut v = sealed(Some("b/k"));
+        v.version_id = Some("a\tb%/=".into());
+        let p = parse_sidecar(&v.to_text(), &pk()).unwrap();
+        assert_eq!(p.version_id, v.version_id);
     }
 
     #[test]

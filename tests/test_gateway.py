@@ -253,7 +253,7 @@ def test_put_needs_write_permission_in_scope(gateway, sealed, owner, parquet):
     w = owner.token("prefix:b/pub/", "*", "rw")
     assert g.req("PUT", "/b/secret/n", w, parquet).verdict == "DENIED_WRITE"
     assert g.req("PUT", "/b/pub/../secret/n", w, parquet).status == 400
-    assert g.req("PUT", "/b/pub/n?partNumber=1&uploadId=x", w, parquet).status == 501
+    assert g.req("PUT", "/b/pub/n?acl", w, parquet).status == 501 and g.req("GET", T + "?versionId=1", w).status == 501
     assert g.req("PUT", "/b/pub/n", w, parquet, x_amz_content_sha256="0" * 64).verdict == "CONTENT_SHA256_MISMATCH"
     assert g.req("PUT", "/b/pub/n", w, b"neither format").verdict == "SEAL_FAILED"
     assert sealed.objects == before

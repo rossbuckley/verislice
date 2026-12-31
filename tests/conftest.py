@@ -1,5 +1,6 @@
 """Fixtures: hostile-on-demand S3 storage, and gateway processes built from this checkout."""
-import http.client, json, os, signal, socket, subprocess, threading, time, urllib.parse
+import hashlib, http.client, json, os, re, signal, socket, subprocess, threading, time, urllib.parse
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -29,10 +30,11 @@ def free_port():
 
 
 class Storage:
-    """In-memory S3 whose operator can misbehave."""
+    """In-memory S3 whose operator can misbehave. Set `versions` to a dict to turn versioning on."""
 
     def __init__(self):
         self.objects, self.log, self.fail_next, self.chunk_delay = {}, [], 0, 0
+        self.versions, self.uploads, self.on_complete = None, {}, lambda data: data
         store = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -57,11 +59,39 @@ class Storage:
                 store.log.append((self.command, self.path, self.headers.get("Range")))
                 return urllib.parse.unquote(u.path).lstrip("/"), urllib.parse.parse_qs(u.query)
 
+            def body(self):
+                return self.rfile.read(int(self.headers["Content-Length"] or 0))
+
             def do_PUT(self):
-                body = self.rfile.read(int(self.headers["Content-Length"]))
-                key, _ = self.target()
-                store.objects[key] = body
-                self.reply(200)
+                body = self.body()
+                key, q = self.target()
+                if "uploadId" not in q: return self.reply(200, **store.save(key, body))
+                up = store.uploads.get(q["uploadId"][0])
+                if not up or up["key"] != key: return self.reply(404)
+                etag = hashlib.md5(body).hexdigest()
+                up["parts"][int(q["partNumber"][0])] = (etag, body)
+                self.reply(200, ETag=f'"{etag}"')
+
+            def do_POST(self):
+                body = self.body().decode()
+                u = urllib.parse.urlsplit(self.path)
+                key, q = self.target()
+                if u.query.startswith("uploads"):
+                    uid = uuid.uuid4().hex + "/+="
+                    store.uploads[uid] = {"key": key, "parts": {}}
+                    return self.reply(200, f"<InitiateMultipartUploadResult><UploadId>{uid}</UploadId></InitiateMultipartUploadResult>".encode())
+                up = store.uploads.get(q["uploadId"][0])
+                if not up or up["key"] != key: return self.reply(404, b"<Error><Code>NoSuchUpload</Code></Error>")
+                want = re.findall(r"<PartNumber>(\d+)</PartNumber><ETag>&quot;(\w+)&quot;</ETag>", body)
+                if any(up["parts"].get(int(n), ("",))[0] != e for n, e in want):
+                    return self.reply(400, b"<Error><Code>InvalidPart</Code></Error>")
+                del store.uploads[q["uploadId"][0]]
+                extra = store.save(key, store.on_complete(b"".join(up["parts"][int(n)][1] for n, _ in want)))
+                self.reply(200, b"<CompleteMultipartUploadResult/>", **extra)
+
+            def do_DELETE(self):
+                key, q = self.target()
+                self.reply(204 if store.uploads.pop(q["uploadId"][0], None) else 404)
 
             def do_GET(self):
                 key, q = self.target()
@@ -69,13 +99,21 @@ class Storage:
                     store.fail_next -= 1
                     return self.reply(503)
                 if "list-type" in q: return self.reply(200, store.listing(key.strip("/"), q))
-                if key not in store.objects: return self.reply(404)
-                data, rng = store.objects[key], self.headers.get("Range")
-                if not rng: return self.reply(200, data)
+                data, rng = store.objects.get(key), self.headers.get("Range")
+                if "versionId" in q: data = (store.versions or {}).get((key, q["versionId"][0]))
+                if data is None: return self.reply(404)
+                etag = f'"{hashlib.md5(data).hexdigest()}"'
+                if self.headers.get("If-None-Match") == etag: return self.reply(304)
+                if not rng: return self.reply(200, data, ETag=etag)
                 a, b = map(int, rng[6:].split("-"))
                 if a >= len(data): return self.reply(416)
                 part = data[a:b + 1]
                 self.reply(206, part, Content_Range=f"bytes {a}-{a + len(part) - 1}/{len(data)}")
+
+            def do_HEAD(self):
+                key, _ = self.target()
+                self.send_response(200 if key in store.objects else 404)
+                self.end_headers()
 
         class Server(ThreadingHTTPServer):
             daemon_threads, request_queue_size = True, 256
@@ -83,6 +121,13 @@ class Storage:
         self.server = Server(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def save(self, key, data):
+        self.objects[key] = data
+        if self.versions is None: return {}
+        vid = f"v{len(self.versions)}/+"
+        self.versions[key, vid] = data
+        return {"x_amz_version_id": vid}
 
     def listing(self, bucket, q):
         prefix, delim = q.get("prefix", [""])[0], q.get("delimiter", [""])[0]

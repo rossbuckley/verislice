@@ -22,21 +22,24 @@ use hyper_util::server::graceful::GracefulShutdown;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 use crate::audit::{json_str, AuditLog, Receipt};
-use crate::cache::{BlockCache, SidecarCache};
+use crate::cache::{BlockCache, Cached, SidecarCache};
 use crate::crypto::{sha256_bytes, to_hex, HashAlgo};
+use crate::limits::{Admission, Limiter};
 use crate::pipeline::{self, Fault, Job, Plan, Verified};
 use crate::s3::{self, ByteRange, ListParams};
-use crate::sidecar::{load_sidecar, parse_sidecar, seal_bytes, write_atomic, SidecarError, SidecarVault};
 use crate::metrics::Metrics;
+use crate::sidecar::{parse_sidecar, read_sidecar, SidecarError, SidecarVault};
+use crate::signer::OwnerSigner;
 use crate::token::{mint, now_secs, Mint, RevocationList, Token, TokenVerifier};
+use crate::upload::{self, version_url, KeyLocks};
 use crate::upstream::{UpstreamClient, UpstreamError};
 
 /// Responses up to this size are sent whole, and their leaves are cached.
 const STREAM_THRESHOLD: usize = 2 * 1024 * 1024;
-const MAX_SIDECAR: usize = 256 * 1024 * 1024;
+pub const MAX_SIDECAR: usize = 256 * 1024 * 1024;
 const MAX_LISTING: usize = 16 * 1024 * 1024;
 /// A client that takes longer than this over one chunk is dropped, which frees the memory it holds.
-const CLIENT_STALL: Duration = Duration::from_secs(60);
+pub const CLIENT_STALL: Duration = Duration::from_secs(60);
 /// How much of a refused upload to read, and for how long, so that the refusal gets through.
 const REFUSED_BODY_MAX: usize = 32 * 1024 * 1024;
 const REFUSED_BODY_WAIT: Duration = Duration::from_secs(3);
@@ -47,10 +50,10 @@ const DRAIN: Duration = Duration::from_secs(25);
 /// Receipts per second for requests with a bad token. Without a cap, anyone could fill the audit disk.
 const UNAUTHENTICATED_RECEIPTS_PER_SEC: u64 = 50;
 
-type RespBody = UnsyncBoxBody<Bytes, io::Error>;
-type Resp = Response<RespBody>;
+pub type RespBody = UnsyncBoxBody<Bytes, io::Error>;
+pub type Resp = Response<RespBody>;
 
-/// Bytes of segment buffers allowed in memory at once, across all requests.
+/// Bytes of buffers allowed in memory at once, across all requests.
 pub struct MemoryBudget {
     sem: Arc<Semaphore>,
     kib: usize,
@@ -88,7 +91,8 @@ pub struct AppState {
     /// Set only with `--demo`, which also opens the control endpoints to everyone.
     pub demo_seed: Option<[u8; 32]>,
     pub admin_token_hash: Option<[u8; 32]>,
-    pub sealer_seed: Option<[u8; 32]>,
+    /// Set only if this gateway accepts uploads.
+    pub sealer: Option<OwnerSigner>,
     pub seal_algo: HashAlgo,
     pub require_binding: bool,
     pub max_put: usize,
@@ -97,9 +101,10 @@ pub struct AppState {
     pub metrics: Metrics,
     pub memory: MemoryBudget,
     pub hash_slots: Semaphore,
-    pub put_slots: Semaphore,
-    /// Keeps two uploads of one key from pairing one's data with the other's sidecar.
-    pub put_locks: [tokio::sync::Mutex<()>; 64],
+    /// Apart from `memory`, so that slow uploads cannot hold up reads.
+    pub upload_memory: MemoryBudget,
+    pub put_locks: KeyLocks,
+    pub limiter: Limiter,
     pub attack: AtomicU8,
     pub draining: AtomicBool,
     /// Current second and the receipts written in it, for `UNAUTHENTICATED_RECEIPTS_PER_SEC`.
@@ -112,7 +117,7 @@ impl AppState {
     }
 }
 
-struct ChannelBody(mpsc::Receiver<Result<Frame<Bytes>, io::Error>>);
+pub struct ChannelBody(pub mpsc::Receiver<Result<Frame<Bytes>, io::Error>>);
 
 impl Body for ChannelBody {
     type Data = Bytes;
@@ -122,11 +127,11 @@ impl Body for ChannelBody {
     }
 }
 
-fn full(data: impl Into<Bytes>) -> RespBody {
+pub fn full(data: impl Into<Bytes>) -> RespBody {
     Full::new(data.into()).map_err(|never| match never {}).boxed_unsync()
 }
 
-fn typed(content_type: &str, body: String) -> Resp {
+pub fn typed(content_type: &str, body: String) -> Resp {
     Response::builder().header("Content-Type", content_type).header("Content-Length", body.len()).body(full(body)).unwrap()
 }
 
@@ -135,6 +140,7 @@ fn deny(status: StatusCode, verdict: &'static str) -> Resp {
     // Codes that S3 SDKs act on; everything else is for humans, who get the verdict.
     let code = match status {
         StatusCode::SERVICE_UNAVAILABLE => "SlowDown",
+        StatusCode::NOT_FOUND if verdict == "NO_SUCH_UPLOAD" => "NoSuchUpload",
         StatusCode::NOT_FOUND => "NoSuchKey",
         StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => "AccessDenied",
         StatusCode::RANGE_NOT_SATISFIABLE => "InvalidRange",
@@ -153,20 +159,27 @@ fn deny(status: StatusCode, verdict: &'static str) -> Resp {
     b.body(full(body)).unwrap()
 }
 
-fn log_event(level: &str, event: &str, object: &str, detail: &str) {
+pub fn log_event(level: &str, event: &str, object: &str, detail: &str) {
     let line = format!("{{\"level\":\"{}\",\"ts\":{},\"event\":\"{}\",\"object\":{},\"detail\":{}}}\n", level, now_secs(), event, json_str(object), json_str(detail));
     // One write per line: `eprintln!` sends fragments, which mix with those of other processes on the same stderr.
     let _ = io::Write::write_all(&mut io::stderr(), line.as_bytes());
 }
 
-fn header<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub fn header<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
     h.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// Outcome of one request: the response, and the verdict to count it under.
-type Outcome = (Resp, &'static str);
+/// Who is asking: a verified token, and its place in the customer's allowance if that is limited.
+#[derive(Clone)]
+pub struct Caller {
+    pub tok: Arc<Token>,
+    pub lim: Option<Arc<Admission>>,
+}
 
-fn refuse(status: StatusCode, verdict: &'static str) -> Outcome {
+/// Outcome of one request: the response, and the verdict to count it under.
+pub type Outcome = (Resp, &'static str);
+
+pub fn refuse(status: StatusCode, verdict: &'static str) -> Outcome {
     (deny(status, verdict), verdict)
 }
 
@@ -233,12 +246,12 @@ async fn control(req: &Parts, st: &Arc<AppState>) -> Outcome {
             };
         }
         "/__info" => {
-            let zero_secrets = st.demo_seed.is_none() && st.sealer_seed.is_none();
+            let zero_secrets = st.demo_seed.is_none() && !st.sealer.as_ref().is_some_and(OwnerSigner::holds_key);
             let owners: Vec<String> = st.owners.iter().map(|k| to_hex(k)).collect();
             let mut b = format!(
                 "{{\"version\":\"{}\",\"mode\":\"{}\",\"demo\":{},\"zero_secrets\":{},\"write_sealing\":{},\"pinned_owner_pk\":\"{}\",\"proxy_pk\":\"{}\"",
                 env!("CARGO_PKG_VERSION"), if matches!(st.mode, ProxyMode::S3Gateway { .. }) { "serve-s3" } else { "serve-remote" },
-                st.demo_seed.is_some(), zero_secrets, st.sealer_seed.is_some(), owners.join(","), to_hex(&st.proxy_pk)
+                st.demo_seed.is_some(), zero_secrets, st.sealer.is_some(), owners.join(","), to_hex(&st.proxy_pk)
             );
             if admin {
                 match &st.mode {
@@ -300,6 +313,9 @@ async fn control(req: &Parts, st: &Arc<AppState>) -> Outcome {
                 ("sidecar_cache_entries", "gauge", entries),
                 ("sidecar_cache_bytes", "gauge", bytes),
                 ("buffer_bytes", "gauge", st.memory.used()),
+                ("upload_buffer_bytes", "gauge", st.upload_memory.used()),
+                ("upstream_credentials_left_seconds", "gauge", up.credentials_left().unwrap_or(u64::from(u32::MAX))),
+                ("audit_receipts_total", "counter", st.audit.receipts()),
                 ("audit_queue_depth", "gauge", st.audit.queue_depth() as u64),
                 ("audit_healthy", "gauge", st.audit.healthy() as u64),
                 ("revoked_tokens", "gauge", st.revoked.len() as u64),
@@ -331,33 +347,37 @@ async fn resolve(st: &Arc<AppState>, key: &str) -> Result<(Arc<SidecarVault>, St
         ProxyMode::S3Gateway { upstream_base, sidecar_dir } => (upstream_base, sidecar_dir),
     };
     if key.is_empty() { return Err(SidecarError::NotFound); }
-    let url = format!("{}/{}", base, s3::encode_key(key));
-    let load = async {
-        let owners = st.owners.clone();
-        let text = match dir {
-            Some(_) => None,
-            None => match st.upstream.fetch_full(&format!("{}.vslice", url), MAX_SIDECAR).await {
-                Ok(raw) => Some(raw),
-                Err(UpstreamError::NotFound) => return Err(SidecarError::NotFound),
-                Err(e) => return Err(SidecarError::Unavailable(e.to_string())),
-            },
+    let load = |old: Option<Arc<Cached>>| async move {
+        let etag = old.as_ref().and_then(|c| c.etag.clone());
+        let found = match dir {
+            Some(d) => {
+                let path = d.join(format!("{}.vslice", key));
+                tokio::task::spawn_blocking(move || read_sidecar(&path, etag.as_deref())).await.map_err(|e| SidecarError::Unavailable(e.to_string()))??
+            }
+            None => st.upstream.fetch_if_changed(&format!("{}.vslice", s3::encode_url(base, key)), etag.as_deref(), MAX_SIDECAR).await.map_err(|e| match e {
+                UpstreamError::NotFound => SidecarError::NotFound,
+                e => SidecarError::Unavailable(e.to_string()),
+            })?,
         };
-        let path = dir.as_ref().map(|d| d.join(format!("{}.vslice", key)));
-        let vault = tokio::task::spawn_blocking(move || match (text, path) {
-            (Some(raw), _) => parse_sidecar(std::str::from_utf8(&raw).map_err(|_| "not UTF-8")?, &owners),
-            (None, Some(p)) => load_sidecar(&p, &owners),
-            (None, None) => Err(SidecarError::NotFound),
-        })
-        .await
-        .map_err(|e| SidecarError::Rejected(e.to_string()))??;
+        let (raw, etag) = match (found, old) {
+            (Some(f), _) => f,
+            (None, Some(c)) => return Ok(Cached::new(Arc::clone(&c.vault), c.etag.clone())),
+            (None, None) => return Err("storage reports no change to something never fetched".into()),
+        };
+        let owners = st.owners.clone();
+        let vault = tokio::task::spawn_blocking(move || parse_sidecar(std::str::from_utf8(&raw).map_err(|_| "not UTF-8")?, &owners))
+            .await
+            .map_err(|e| SidecarError::Rejected(e.to_string()))??;
         match &vault.object {
             // Otherwise storage could answer for one object with another that is just as validly sealed.
             Some(o) if o != key => Err(SidecarError::WrongObject),
             None if st.require_binding => Err(SidecarError::WrongObject),
-            _ => Ok(vault),
+            _ => Ok(Cached::new(Arc::new(vault), etag)),
         }
     };
-    Ok((st.sidecars.get_or_load(key, load).await?, url))
+    let vault = st.sidecars.get_or_load(key, load).await?;
+    let url = version_url(&s3::encode_url(base, key), vault.version_id.as_deref());
+    Ok((vault, url))
 }
 
 fn sidecar_refusal(key: &str, e: SidecarError) -> Outcome {
@@ -410,28 +430,30 @@ async fn data(req: &Parts, body: &mut Option<Incoming>, st: &Arc<AppState>) -> O
             return refuse(if reason == "TOKEN_REVOKED" { StatusCode::FORBIDDEN } else { StatusCode::UNAUTHORIZED }, reason);
         }
     };
-    let method = &req.method;
-    if method == Method::GET && query.split('&').any(|kv| kv == "list-type=2") { return list(st, &tok, path, query).await; }
+    let lim = match st.limiter.admit(&tok.id) {
+        Ok(l) => l,
+        // No receipt: a client that ignores its limit could otherwise fill the audit log with refusals.
+        Err(_) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "RATE_LIMITED"),
+    };
+    let who = Caller { tok, lim };
+    let (tok, method) = (&who.tok, &req.method);
+    if method == Method::GET && query.split('&').any(|kv| kv == "list-type=2") { return list(st, tok, path, query).await; }
     let Some(key) = s3::object_key(obj_path) else { return refuse(StatusCode::BAD_REQUEST, "INVALID_KEY") };
 
-    match *method {
-        Method::GET | Method::HEAD => {
-            if !tok.read { return denied(st, "DENIED_READ", &tok, &key).await; }
-            read(st, &tok, &key, method, &req.headers).await
-        }
-        Method::PUT => {
-            // Sealing a single part, or an ACL document, as if it were the object would sign garbage.
-            if ["partNumber", "uploadId", "acl", "tagging", "retention", "legal-hold"].iter().any(|k| has(k)) || req.headers.contains_key("x-amz-copy-source") {
-                return refuse(StatusCode::NOT_IMPLEMENTED, "UNSUPPORTED_S3_OPERATION");
-            }
-            put(st, &tok, &key, &req.headers, body).await
-        }
-        Method::POST if has("uploads") || has("uploadId") => refuse(StatusCode::NOT_IMPLEMENTED, "UNSUPPORTED_S3_OPERATION"),
-        _ => refuse(StatusCode::METHOD_NOT_ALLOWED, "METHOD_NOT_ALLOWED"),
+    // Answering these as if they were plain reads and writes would return, or sign, the wrong thing.
+    let unsupported = ["acl", "tagging", "retention", "legal-hold", "attributes", "torrent", "versionId"];
+    let reads = matches!(*method, Method::GET | Method::HEAD);
+    // Every object reads as if it had been stored in one part, and asking for part 1 then means all of it.
+    let other_part = s3::query_param(query, "partNumber").is_some_and(|n| n != "1");
+    if unsupported.iter().any(|k| has(k)) || (reads && (has("uploads") || has("uploadId") || other_part)) || req.headers.contains_key("x-amz-copy-source") {
+        return refuse(StatusCode::NOT_IMPLEMENTED, "UNSUPPORTED_S3_OPERATION");
     }
+    if !reads { return upload::write(st, &who, &key, method, query, &req.headers, body).await; }
+    if !tok.read { return denied(st, "DENIED_READ", tok, &key).await; }
+    read(st, &who, &key, method, &req.headers).await
 }
 
-async fn denied(st: &AppState, verdict: &'static str, tok: &Token, object: &str) -> Outcome {
+pub async fn denied(st: &AppState, verdict: &'static str, tok: &Token, object: &str) -> Outcome {
     st.audit.record(Receipt { verdict, token_id: tok.id.clone(), object: object.into(), ..Default::default() }).await;
     refuse(StatusCode::FORBIDDEN, verdict)
 }
@@ -470,7 +492,8 @@ fn in_scope(st: &AppState, tok: &Token, key: &str, vault: &SidecarVault) -> bool
     tok.allows_object(key, Some(&to_hex(&vault.root)))
 }
 
-async fn read(st: &Arc<AppState>, tok: &Arc<Token>, key: &str, method: &Method, headers: &HeaderMap) -> Outcome {
+async fn read(st: &Arc<AppState>, who: &Caller, key: &str, method: &Method, headers: &HeaderMap) -> Outcome {
+    let tok = &who.tok;
     if matches!(st.mode, ProxyMode::S3Gateway { .. }) && !tok.allows_object(key, None) {
         return denied(st, "TOKEN_SCOPE_MISMATCH", tok, key).await;
     }
@@ -521,18 +544,20 @@ async fn read(st: &Arc<AppState>, tok: &Arc<Token>, key: &str, method: &Method, 
         b = b.header("Content-Length", end - start).header("X-Verislice-Verdict", "VERIFIED");
         if plan.redacted_bytes > 0 { b = b.header("X-Verislice-Redacted-Bytes", plan.redacted_bytes); }
 
-        match respond(st, tok, &vault, url, plan, rec, b).await {
+        match respond(st, who, &vault, url, plan, rec, b).await {
             Ok(r) => return (r, "VERIFIED"),
             Err(failed) => {
                 let (fault, mut rec) = *failed;
                 // The object may have been re-sealed since its sidecar was cached. Look again before raising an alarm.
-                let mismatch = matches!(fault, Fault::Tamper(_) | Fault::Upstream(UpstreamError::Changed(_)));
+                // With versions, the one the cached sidecar names may have been deleted since.
+                let mismatch = matches!(fault, Fault::Tamper(_) | Fault::Upstream(UpstreamError::Changed(_) | UpstreamError::NotFound));
                 if mismatch && !retried && matches!(st.mode, ProxyMode::S3Gateway { .. }) {
                     st.sidecars.invalidate_if(key, &vault).await;
                     retried = true;
-                    if resolve(st, key).await.is_ok_and(|(v, _)| v.root != vault.root) { continue; }
+                    if resolve(st, key).await.is_ok_and(|(v, _)| (v.root, &v.version_id) != (vault.root, &vault.version_id)) { continue; }
                 }
                 let (status, verdict, detail) = match fault {
+                    Fault::Throttled => return refuse(StatusCode::SERVICE_UNAVAILABLE, "RATE_LIMITED"),
                     Fault::Tamper(col) => { rec.columns = vec![col.clone()]; (StatusCode::BAD_GATEWAY, "REJECTED_TAMPER", format!("hash mismatch in {}", col)) }
                     Fault::Upstream(UpstreamError::Changed(e)) => (StatusCode::BAD_GATEWAY, "OBJECT_CHANGED", e),
                     Fault::Upstream(UpstreamError::NotFound) => (StatusCode::NOT_FOUND, "OBJECT_NOT_FOUND", "sidecar exists, object does not".into()),
@@ -568,12 +593,12 @@ async fn settle(st: &AppState, plan: &Plan, mut rec: Receipt, verdict: &'static 
 
 /// Send the response, or give the fault back if it happened before anything was sent.
 async fn respond(
-    st: &Arc<AppState>, tok: &Arc<Token>, vault: &Arc<SidecarVault>, url: String, mut plan: Plan, mut rec: Receipt,
+    st: &Arc<AppState>, who: &Caller, vault: &Arc<SidecarVault>, url: String, mut plan: Plan, mut rec: Receipt,
     b: hyper::http::response::Builder,
 ) -> Result<Resp, Box<(Fault, Receipt)>> {
     let (start, end) = rec.range;
     let small = end - start <= STREAM_THRESHOLD;
-    let job = Job { state: Arc::clone(st), vault: Arc::clone(vault), url, tok: Arc::clone(tok), start, end, cache: small };
+    let job = Job { state: Arc::clone(st), vault: Arc::clone(vault), url, who: who.clone(), start, end, cache: small };
     let segments = std::mem::take(&mut plan.segments);
     let first_real = segments.iter().position(|s| !s.blank).unwrap_or(0);
     let mut parts = pipeline::run(Arc::new(job), segments);
@@ -631,97 +656,6 @@ async fn respond(
     Ok(b.header("X-Verislice-Mode", "streaming").body(ChannelBody(rx).boxed_unsync()).unwrap())
 }
 
-async fn put(st: &Arc<AppState>, tok: &Arc<Token>, key: &str, h: &HeaderMap, body_slot: &mut Option<Incoming>) -> Outcome {
-    let ProxyMode::S3Gateway { upstream_base, sidecar_dir } = &st.mode else { return refuse(StatusCode::METHOD_NOT_ALLOWED, "METHOD_NOT_ALLOWED") };
-    let Some(seed) = st.sealer_seed else { return refuse(StatusCode::FORBIDDEN, "WRITE_SEALING_DISABLED") };
-    // A root-scoped token names existing content, so it can never authorise new content.
-    if !tok.write || !tok.allows_object(key, Some("")) { return denied(st, "DENIED_WRITE", tok, key).await; }
-    if key.ends_with(".vslice") { return refuse(StatusCode::BAD_REQUEST, "INVALID_KEY"); }
-
-    let chunked = header(h, "content-encoding").is_some_and(|e| e.contains("aws-chunked")) || header(h, "x-amz-content-sha256").is_some_and(|v| v.starts_with("STREAMING-"));
-    let decoded_len = header(h, "x-amz-decoded-content-length").and_then(|v| v.parse::<usize>().ok());
-    let want_sha = header(h, "x-amz-content-sha256").filter(|v| v.len() == 64).map(str::to_ascii_lowercase);
-    if body_slot.as_ref().is_some_and(|b| b.size_hint().lower() > st.max_put as u64) { return refuse(StatusCode::PAYLOAD_TOO_LARGE, "ENTITY_TOO_LARGE"); }
-    // Uploads are held in memory while they are sealed, so only a few may run at once.
-    let Ok(Ok(_slot)) = tokio::time::timeout(Duration::from_secs(10), st.put_slots.acquire()).await else {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, "OVERLOADED");
-    };
-    let Some(incoming) = body_slot.take() else { return refuse(StatusCode::BAD_REQUEST, "BAD_PUT_BODY") };
-    let mut incoming = Limited::new(incoming, st.max_put);
-    let mut buf = bytes::BytesMut::new();
-    loop {
-        match tokio::time::timeout(CLIENT_STALL, incoming.frame()).await {
-            Ok(Some(Ok(f))) => if let Ok(d) = f.into_data() { buf.extend_from_slice(&d) },
-            Ok(None) => break,
-            Ok(Some(Err(e))) if e.is::<http_body_util::LengthLimitError>() => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "ENTITY_TOO_LARGE"),
-            _ => return refuse(StatusCode::BAD_REQUEST, "BAD_PUT_BODY"),
-        }
-    }
-    let mut body = buf.freeze();
-    if chunked {
-        match s3::decode_aws_chunked(body, decoded_len) {
-            Ok(b) => body = b,
-            Err(_) => return refuse(StatusCode::BAD_REQUEST, "BAD_PUT_BODY"),
-        }
-    }
-
-    let (data, algo, object) = (body.clone(), st.seal_algo, key.to_string());
-    let sealed = tokio::task::spawn_blocking(move || {
-        if want_sha.is_some_and(|w| w != to_hex(&sha256_bytes(&data))) { return Err("SHA256"); }
-        let v = seal_bytes(&data, &seed, 1024 * 1024, algo, Some(object)).map_err(|_| "SEAL")?;
-        Ok((v.to_text(), v))
-    })
-    .await;
-    let (text, vault) = match sealed {
-        Ok(Ok(v)) => v,
-        Ok(Err("SHA256")) => return refuse(StatusCode::BAD_REQUEST, "CONTENT_SHA256_MISMATCH"),
-        _ => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "SEAL_FAILED"),
-    };
-
-    // Finish even if the client hangs up: stopping between the two writes would leave the object unreadable.
-    let (st2, key2) = (Arc::clone(st), key.to_string());
-    let (url, dir) = (format!("{}/{}", upstream_base, s3::encode_key(key)), sidecar_dir.clone());
-    let vault = Arc::new(vault);
-    let (v2, size) = (Arc::clone(&vault), body.len());
-    let written = tokio::spawn(async move {
-        let _guard = st2.put_locks[sha256_bytes(key2.as_bytes())[0] as usize % st2.put_locks.len()].lock().await;
-        st2.upstream.put_object(&url, body).await.map_err(|e| ("UPSTREAM_PUT_FAILED", e.to_string()))?;
-        let side = match dir {
-            Some(d) => {
-                let dst = d.join(format!("{}.vslice", key2));
-                tokio::task::spawn_blocking(move || {
-                    std::fs::create_dir_all(dst.parent().ok_or("no parent")?).map_err(|e| e.to_string())?;
-                    write_atomic(&dst, text.as_bytes())
-                }).await.map_err(|e| e.to_string()).and_then(|r| r)
-            }
-            None => st2.upstream.put_object(&format!("{}.vslice", url), text.into()).await.map_err(|e| e.to_string()),
-        };
-        side.map_err(|e| ("SIDECAR_WRITE_FAILED", e))?;
-        st2.sidecars.insert(&key2, v2).await;
-        Ok(())
-    })
-    .await
-    .unwrap_or_else(|e| Err(("PUT_FAILED", e.to_string())));
-
-    let mut rec = Receipt { token_id: tok.id.clone(), object: key.into(), range: (0, size), root: vault.root, ..Default::default() };
-    if let Err((verdict, e)) = written {
-        log_event("error", verdict, key, &e);
-        rec.verdict = verdict;
-        st.audit.record(rec).await;
-        return refuse(StatusCode::BAD_GATEWAY, verdict);
-    }
-    rec.verdict = "PUT_SEALED";
-    st.audit.record(rec).await;
-    let root = to_hex(&vault.root);
-    let resp = Response::builder()
-        .header("Content-Length", "0")
-        .header("ETag", format!("\"{}\"", root))
-        .header("X-Verislice-Sealed", "true")
-        .header("X-Verislice-Root", root)
-        .header("X-Verislice-Hash", algo.as_str());
-    (resp.body(full(Bytes::new())).unwrap(), "PUT_SEALED")
-}
-
 // -------------------------------------------------------------------------------------------------- listener
 
 async fn stop_signal() {
@@ -745,7 +679,11 @@ pub async fn serve(st: Arc<AppState>, addr: SocketAddr, max_conns: usize, banner
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
             let s = Arc::clone(&reloader);
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || s.revoked.reload()).await { log_event("error", "revocation_reload_failed", "", &e.to_string()); }
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(e) = s.revoked.reload() { log_event("error", "revocation_reload_failed", "", &e.to_string()); }
+                if let Err(e) = s.limiter.reload() { log_event("error", "limits_reload_failed", "", &e); }
+            })
+            .await;
         }
     });
 
