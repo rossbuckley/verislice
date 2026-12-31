@@ -1,7 +1,7 @@
 # verislice
 
 **Zero-copy, cryptographically verified sub-object streaming for Parquet and SafeTensors.**  
-A **~690 KB, zero-dependency Rust binary** with built-in RFC 8032 Ed25519, column-scoped revocable capability tokens, and Thrift footer statistics scrubbing.
+A **604 KB (macOS) / 691 KB (Linux), zero-dependency Rust binary** with built-in RFC 8032 Ed25519, column-scoped revocable capability tokens, and Thrift footer statistics scrubbing.
 
 Stream a single verified tensor or SQL column directly from remote HTTPS/S3 into **unmodified DuckDB or PyTorch**—never downloading the full file, never trusting the storage host, and never leaking forbidden column metadata.
 
@@ -58,7 +58,7 @@ rm berkeley_gnm_recon.parquet
 ### 3. Query with unmodified DuckDB SQL
 ```bash
 TOK=$(curl -s "[http://127.0.0.1:8789/__mint?cols=timestamp,episode_index](http://127.0.0.1:8789/__mint?cols=timestamp,episode_index)" | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
-duckdb -c "INSTALL httpfs; LOAD httpfs; SELECT COUNT(*), MAX(timestamp) FROM read_parquet('[http://127.0.0.1:8789/tok/$TOK/data.parquet](http://127.0.0.1:8789/tok/$TOK/data.parquet)');"
+duckdb -c "INSTALL httpfs; LOAD httpfs; SELECT COUNT(*), MAX(timestamp) FROM read_parquet('http://127.0.0.1:8789/tok/$TOK/data.parquet');"
 ```
 
 ### Reproducible Demos
