@@ -49,14 +49,16 @@ try:
 
     api("/__attack/bitflip")
     try:
-        con.execute(f"SELECT MAX(timestamp) FROM read_parquet('http://127.0.0.1:8789/tok/{tok}/data.parquet?s=2')").fetchall()
+        con.execute(f"SELECT SUM(timestamp) FROM read_parquet('http://127.0.0.1:8789/tok/{tok}/data.parquet?s=2')").fetchall()
+        raise RuntimeError("Live bitflip should have been blocked!")
     except Exception as e:
         print("Live bitflip blocked:", str(e).splitlines()[0])
 
     api("/__attack/honest")
     api(f"/__revoke/{tok_id}")
     try:
-        con.execute(f"SELECT MAX(timestamp) FROM read_parquet('http://127.0.0.1:8789/tok/{tok}/data.parquet?s=3')").fetchall()
+        con.execute(f"SELECT SUM(timestamp) FROM read_parquet('http://127.0.0.1:8789/tok/{tok}/data.parquet?s=3')").fetchall()
+        raise RuntimeError("Revoked token should have been blocked!")
     except Exception as e:
         print("Revoked token blocked:", str(e).splitlines()[0])
 

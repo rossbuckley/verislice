@@ -1,13 +1,20 @@
 [package]
 name = "verislice"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Drop-in S3 Gateway with pooled HTTP/2, SigV4, and cryptographic sub-object verification"
+description = "Async HTTP/2 streaming S3 gateway with hardware SHA-256/BLAKE3 sub-object verification and bounded sidecar caching"
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+blake3 = "1"
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
+moka = { version = "0.12", features = ["future"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+ring = "0.17"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 
 [profile.release]
 opt-level = 3
