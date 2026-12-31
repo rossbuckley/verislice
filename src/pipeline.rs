@@ -13,7 +13,7 @@ use futures_util::{stream, Stream, StreamExt};
 use tokio::sync::OwnedSemaphorePermit;
 use crate::cache::{Block, BlockKey};
 use crate::parquet::scrub_parquet_footer_leaf;
-use crate::server::AppState;
+use crate::server::{AppState, Caller};
 use crate::sidecar::SidecarVault;
 use crate::token::Token;
 use crate::upstream::UpstreamError;
@@ -34,6 +34,8 @@ pub enum Fault {
     Tamper(String),
     Upstream(UpstreamError),
     Overloaded,
+    /// The customer is over its bandwidth.
+    Throttled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +87,8 @@ pub struct Job {
     pub state: Arc<AppState>,
     pub vault: Arc<SidecarVault>,
     pub url: String,
-    pub tok: Arc<Token>,
+    /// Keeps the request counted against its customer until the last segment is done.
+    pub who: Caller,
     pub start: usize,
     pub end: usize,
     /// Keep verified leaves for later requests. Off for big scans, which would flush out the hot set.
@@ -122,6 +125,8 @@ async fn run_segment(job: Arc<Job>, seg: Segment, first: bool) -> Result<Verifie
     let (out_s, out_e) = (seg_s.max(job.start), seg_e.min(job.end));
     let mut out = Verified::default();
 
+    // Before taking any memory, so that a customer being slowed down does not hold on to what others need.
+    if let Some(l) = &job.who.lim { l.pace(out_e - out_s, first).await.map_err(|_| Fault::Throttled)?; }
     if seg.blank && vault.labels_signed {
         push_zeros(&mut out.chunks, out_e - out_s);
         return Ok(out);
@@ -183,10 +188,10 @@ fn check(job: &Job, seg: Segment, raw: Bytes, (out_s, out_e): (usize, usize), us
             if use_cache { job.state.blocks.put(key, bytes, 0); }
             continue;
         }
-        let (scrubbed, n) = scrub_parquet_footer_leaf(bytes, &job.tok.cols).map_err(|_| Fault::Tamper(m.column.to_string()))?;
+        let (scrubbed, n) = scrub_parquet_footer_leaf(bytes, &job.who.tok.cols).map_err(|_| Fault::Tamper(m.column.to_string()))?;
         out.scrubbed += n;
         if use_cache {
-            key.view = job.tok.view();
+            key.view = job.who.tok.view();
             job.state.blocks.put(key, &scrubbed, n);
         }
         if pending < m.abs_start { out.chunks.push(raw.slice(pending - base..m.abs_start - base)); }
@@ -203,7 +208,7 @@ fn from_cache(job: &Job, seg: &Segment) -> Option<Verified> {
     let mut out = Verified::default();
     for i in seg.leaves.clone() {
         let m = &job.vault.leaves_meta[i];
-        let view = if m.is_footer() { job.tok.view() } else { [0; 32] };
+        let view = if m.is_footer() { job.who.tok.view() } else { [0; 32] };
         let Block { bytes, scrubbed } = job.state.blocks.get(&BlockKey { root: job.vault.root, leaf: i, view })?;
         out.scrubbed += scrubbed;
         out.chunks.push(bytes.slice(job.start.max(m.abs_start) - m.abs_start..job.end.min(m.abs_end) - m.abs_start));

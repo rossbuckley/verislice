@@ -50,11 +50,24 @@ Clients use any S3 SDK with path-style addressing and pass the token as the **se
 
 Run `verislice --help` for every option. Each one can also be set as `VERISLICE_<NAME>`.
 
-* **Upstream credentials:** `UPSTREAM_AWS_ACCESS_KEY_ID`, `UPSTREAM_AWS_SECRET_ACCESS_KEY`, `UPSTREAM_AWS_SESSION_TOKEN`, `UPSTREAM_AWS_REGION`. They are read once at startup, so restart the gateway when they rotate.
-* **Uploads:** start with `--sealer-key owner.key` and mint a token with `--perms w` or `rw`. The gateway seals each PUT and binds it to its key. Multipart uploads are refused with 501.
+* **Upstream credentials:** on AWS, use `--upstream-auth aws`. It takes the usual sources in the usual order (`AWS_*` keys, IRSA, shared credentials file, ECS or EKS Pod Identity, EC2 instance role) and renews temporary credentials in the background before they expire. SSO and `credential_process` profiles are not supported. For fixed keys, set `UPSTREAM_AWS_ACCESS_KEY_ID`, `UPSTREAM_AWS_SECRET_ACCESS_KEY` and optionally `UPSTREAM_AWS_SESSION_TOKEN`. The region is `UPSTREAM_AWS_REGION` in both cases.
+* **Uploads:** start with `--sealer-key <KEY>` and mint a token with `--perms w` or `rw`. The gateway seals each upload and binds it to its key. See [Uploads](#uploads).
+* **Keys the gateway never holds:** wherever a key file is expected, `awskms:<key id, ARN or alias>` uses an Ed25519 key in AWS KMS (key spec `ECC_NIST_EDWARDS25519`), and `exec:<program>` asks a program of yours, for example one that talks to a PKCS#11 HSM or to Vault. This covers `seal`, `mint`, `pubkey` and `--sealer-key`. The audit log is still signed with a key file, because it signs thousands of receipts per second.
+* **Limits per customer:** `--limit-rps`, `--limit-mb-per-sec` and `--limit-concurrency`, with exceptions in `--limits-file`, which is re-read when it changes. A customer is the part of a token id before the first `:`, so mint with `--customer acme`. Requests over the limit get `503 SlowDown`, which S3 clients retry, and bandwidth is paced. Each replica counts for itself.
 * **Key rotation:** `--owner-pk` takes a comma-separated list.
 * **Health and metrics:** `/__healthz` and `/__readyz` are open. `/__metrics` (Prometheus), `/__stats` and `/__revoke/<token id>` need `Authorization: Bearer <VERISLICE_ADMIN_TOKEN>`.
 * **TLS:** terminate it in front of the gateway. Tokens are bearer credentials, so never send them over plain HTTP across a network.
+
+### Uploads
+
+Single PUTs and multipart uploads both work, so `aws s3 cp`, boto3, DuckDB's `COPY ... TO 's3://...'` and PyArrow can write through the gateway. Only Parquet and SafeTensors files are accepted.
+
+A multipart upload is sealed when it completes. The gateway reads the object back from storage, checks it against the SHA-256 of every part as the client sent it, and only then signs. The part hashes travel in the ETags that clients hand back at the end, so the parts of one upload can go through different replicas. Sealing ran at 1.2 GB/s on 4 cores with memory use independent of object size. Until it is done, a new object is not visible.
+
+* **Turn on bucket versioning.** Seals then name the exact version they belong to, so overwrites are atomic for readers and any number of replicas can write the same key. The gateway needs `s3:GetObjectVersion`. Add a lifecycle rule that expires old versions.
+* Without versioning, an object and its sidecar are two separate writes. Readers can get a 502 while an object is being overwritten, which for a large multipart upload lasts as long as sealing does, and all writes for one key have to go through one replica.
+* Add a lifecycle rule that aborts incomplete multipart uploads, as for any S3 bucket.
+* Not supported: `UploadPartCopy`, `CopyObject`, `ListParts`, `DeleteObject`, reading by `versionId`, user metadata, and multipart objects over about 100 GB.
 
 ### Running several replicas
 
@@ -62,8 +75,8 @@ Replicas share nothing they need to coordinate on, so put any number behind a lo
 
 * Give each one its own `--audit-log`. A second process on the same log refuses to start.
 * Point them all at one shared `--revocation-file`. A revocation reaches the others within about 2 seconds.
-* A re-sealed object is picked up at once if its bytes changed, and after `--sidecar-ttl` otherwise.
-* Send all writes for one key to one replica. An object and its sidecar are two uploads, so concurrent writers on *different* replicas can leave a mismatched pair, which then fails closed. During any overwrite, readers can briefly get a 502.
+* An overwrite through one replica reaches the others within `--sidecar-ttl` (5 seconds). Until then they may serve the previous version. With `--sidecar-ttl 0` they check on every request, which costs one small conditional GET.
+* Record the metric `verislice_audit_receipts_total` off the machine. If `verify-log` over all log files finds fewer receipts than that, some were cut off.
 
 ### Gateway throughput
 
@@ -152,10 +165,10 @@ SIGNED AUDIT CHAIN VALID: 23 receipts (SHA-256 + Ed25519 OK)
 * **Not TEE Confidentiality:** `verislice` proves **integrity, coordinate binding, and column/metadata scoping**. If you need to hide *permitted* bytes from the machine executing the compute, you still need hardware enclaves (SEV-SNP / TDX / Nitro).
 * **Not GPUDirect Storage (GDS):** The Tesla T4 benchmark measures warmed host-to-device DMA via pinned memory—not bare-metal `nvidia-fs` storage-to-VRAM bypass.
 * **Rollback:** Storage can serve an *older* version of an object together with that version's genuine sidecar. Nothing in a signature shows that something newer exists.
-* **Audit Log Truncation:** A hash chain cannot show that receipts were cut off its *end*. Ship the log, or at least its head hash, off the machine. Receipts are written asynchronously, so a crash can lose the last few.
+* **Audit Log Truncation:** A hash chain cannot show that receipts were cut off its *end*. Ship the log, or at least the receipt count from `/__metrics`, off the machine. Receipts are written asynchronously, so a crash can lose the last few.
 * **SafeTensors Names:** Any valid token can read the header, which lists every tensor's name, shape and `__metadata__`. Only tensor data is scoped.
 * **Old Sidecars (v1/v2):** Their signature does not cover column labels, so the gateway fetches and checks even the leaves it is about to redact. Re-seal to get that bandwidth back.
-* **Demo Key Custody:** `verislice.rs` and `--demo` use public demo seeds so that anyone can reproduce every proof in 10 seconds. The gateway refuses to start without `--owner-pk` unless `--demo` is given. Its own keys are files; there is no KMS/HSM integration yet.
+* **Demo Key Custody:** `verislice.rs` and `--demo` use public demo seeds so that anyone can reproduce every proof in 10 seconds. The gateway refuses to start without `--owner-pk` unless `--demo` is given. Use `awskms:` or `exec:` to keep the owner key out of the gateway altogether.
 
 ---
 
@@ -172,6 +185,8 @@ SIGNED AUDIT CHAIN VALID: 23 receipts (SHA-256 + Ed25519 OK)
 cargo test && cargo build --release
 pip install -r tests/requirements.txt && python -m pytest tests
 ```
+
+`tests/test_real_s3.py` runs against a real S3 server if you name one: `VERISLICE_TEST_S3=http://access:secret@host:port`. CI uses VersityGW. It creates and fills its own buckets and does not delete them.
 
 ---
 

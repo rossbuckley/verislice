@@ -80,8 +80,21 @@ pub struct Mint<'a> {
     pub cols: &'a str,
 }
 
-/// Returns `(token, expiry)`. Read-only tokens use the v2 format, so gateways that predate v3 accept them.
-pub fn mint(owner_seed: &[u8; 32], m: &Mint) -> Result<(String, u64), String> {
+/// A token that still needs the owner's signature.
+pub struct Unsigned {
+    pub message: String,
+    unsigned: String,
+    pub exp: u64,
+}
+
+impl Unsigned {
+    pub fn with(self, sig: &[u8; 64]) -> String {
+        format!("{}~{}", self.unsigned, to_hex(sig))
+    }
+}
+
+/// Read-only tokens use the v2 format, so gateways that predate v3 accept them.
+pub fn prepare(m: &Mint) -> Result<Unsigned, String> {
     if !valid_id(m.id) { return Err("token id: use 1-128 characters from A-Z a-z 0-9 _ - . : @".into()); }
     if m.scope.contains('~') || m.cols.contains('~') { return Err("scope and cols cannot contain '~'".into()); }
     parse_scope(m.scope).ok_or("scope must be root:<hex>, prefix:<bucket/path/> or prefix:*")?;
@@ -92,8 +105,14 @@ pub fn mint(owner_seed: &[u8; 32], m: &Mint) -> Result<(String, u64), String> {
         "w" | "rw" => ("v3", format!("{}~{}~{}~{}~{}", m.id, exp, m.scope, m.perms, m.cols)),
         _ => return Err("perms must be r, w or rw".into()),
     };
-    let sig = ed25519::sign(owner_seed, format!("verislice.cap.{}|{}", ver, body).as_bytes());
-    Ok((format!("{}~{}~{}", ver, body, to_hex(&sig)), exp))
+    Ok(Unsigned { message: format!("verislice.cap.{}|{}", ver, body), unsigned: format!("{}~{}", ver, body), exp })
+}
+
+/// Returns `(token, expiry)`.
+pub fn mint(owner_seed: &[u8; 32], m: &Mint) -> Result<(String, u64), String> {
+    let u = prepare(m)?;
+    let (sig, exp) = (ed25519::sign(owner_seed, u.message.as_bytes()), u.exp);
+    Ok((u.with(&sig), exp))
 }
 
 fn split_cols(csv: &str) -> Vec<String> {

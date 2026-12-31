@@ -7,7 +7,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
@@ -40,6 +40,7 @@ enum Msg {
 pub struct AuditLog {
     tx: mpsc::Sender<Msg>,
     healthy: Arc<AtomicBool>,
+    written: Arc<AtomicU64>,
 }
 
 pub struct AuditConfig {
@@ -56,6 +57,8 @@ impl AuditLog {
         let (tx, mut rx) = mpsc::channel(QUEUE);
         let healthy = Arc::new(AtomicBool::new(true));
         let flag = Arc::clone(&healthy);
+        let written = Arc::new(AtomicU64::new(w.seq));
+        let count = Arc::clone(&written);
         std::thread::Builder::new()
             .name("audit".into())
             .spawn(move || {
@@ -75,11 +78,12 @@ impl AuditLog {
                         std::thread::sleep(Duration::from_millis(500));
                     }
                     flag.store(true, Ordering::Relaxed);
+                    count.store(w.seq, Ordering::Relaxed);
                     for f in flushes { let _ = f.send(()); }
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Self { tx, healthy })
+        Ok(Self { tx, healthy, written })
     }
 
     pub async fn record(&self, r: Receipt) {
@@ -95,6 +99,8 @@ impl AuditLog {
     }
 
     pub fn healthy(&self) -> bool { self.healthy.load(Ordering::Relaxed) }
+    /// Length of the chain on disk. Monitoring that records it can tell if receipts are later cut off the end.
+    pub fn receipts(&self) -> u64 { self.written.load(Ordering::Relaxed) }
     pub fn queue_depth(&self) -> usize { QUEUE - self.tx.capacity() }
 }
 

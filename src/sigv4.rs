@@ -9,8 +9,14 @@ pub struct AwsCreds {
     pub access_key: String,
     pub secret_key: String,
     pub session_token: Option<String>,
-    pub region: String,
-    pub service: String,
+    /// Unix seconds. None for keys that do not expire.
+    pub expires: Option<u64>,
+}
+
+/// `Host` header for a URL: the port appears only if it is not the scheme's default.
+pub fn host_of(url: &reqwest::Url) -> String {
+    let host = url.host_str().unwrap_or("");
+    url.port().map_or_else(|| host.to_string(), |p| format!("{}:{}", host, p))
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
@@ -72,19 +78,23 @@ pub struct Request<'a> {
     pub host: &'a str,
     pub path: &'a str,
     pub query: &'a str,
-    pub range: Option<&'a str>,
     pub payload_sha256: &'a str,
+    pub region: &'a str,
+    pub service: &'a str,
+    /// More headers to send and sign, with lower-case names.
+    pub extra: &'a [(&'a str, &'a str)],
 }
 
-pub fn sign(creds: &AwsCreds, req: &Request) -> Vec<(&'static str, String)> {
+/// Every header the request needs except `Host`.
+pub fn sign(creds: &AwsCreds, req: &Request) -> Vec<(String, String)> {
     let (date, amz_date) = utc_amz_timestamps();
     sign_at(creds, req, &date, &amz_date)
 }
 
-fn sign_at(creds: &AwsCreds, req: &Request, date: &str, amz_date: &str) -> Vec<(&'static str, String)> {
+fn sign_at(creds: &AwsCreds, req: &Request, date: &str, amz_date: &str) -> Vec<(String, String)> {
     let mut hdrs: Vec<(&str, &str)> =
         vec![("host", req.host), ("x-amz-content-sha256", req.payload_sha256), ("x-amz-date", amz_date)];
-    if let Some(r) = req.range { hdrs.push(("range", r)); }
+    hdrs.extend_from_slice(req.extra);
     if let Some(tok) = &creds.session_token { hdrs.push(("x-amz-security-token", tok)); }
     hdrs.sort();
 
@@ -97,22 +107,18 @@ fn sign_at(creds: &AwsCreds, req: &Request, date: &str, amz_date: &str) -> Vec<(
         "{}\n{}\n{}\n{}\n{}\n{}",
         req.method, canonical_path, canonicalize_query(req.query), canonical_headers, signed_headers, req.payload_sha256
     );
-    let scope = format!("{}/{}/{}/aws4_request", date, creds.region, creds.service);
+    let scope = format!("{}/{}/{}/aws4_request", date, req.region, req.service);
     let string_to_sign = format!("AWS4-HMAC-SHA256\n{}\n{}\n{}", amz_date, scope, to_hex(&sha256_bytes(canonical_request.as_bytes())));
 
     let mut key = hmac_sha256(format!("AWS4{}", creds.secret_key).as_bytes(), date.as_bytes());
-    for part in [creds.region.as_str(), creds.service.as_str(), "aws4_request"] {
+    for part in [req.region, req.service, "aws4_request"] {
         key = hmac_sha256(&key, part.as_bytes());
     }
     let signature = to_hex(&hmac_sha256(&key, string_to_sign.as_bytes()));
 
-    let mut out = vec![
-        ("authorization", format!("AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}", creds.access_key, scope, signed_headers, signature)),
-        ("x-amz-date", amz_date.to_string()),
-        ("x-amz-content-sha256", req.payload_sha256.to_string()),
-    ];
-    if let Some(tok) = &creds.session_token { out.push(("x-amz-security-token", tok.clone())); }
-    out
+    let auth = format!("AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}", creds.access_key, scope, signed_headers, signature);
+    let sent = hdrs.iter().filter(|(k, _)| *k != "host").map(|(k, v)| (k.to_string(), v.to_string()));
+    std::iter::once(("authorization".to_string(), auth)).chain(sent).collect()
 }
 
 #[cfg(test)]
@@ -124,21 +130,20 @@ mod tests {
             access_key: "AKIAIOSFODNN7EXAMPLE".into(),
             secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
             session_token: None,
-            region: "us-east-1".into(),
-            service: "s3".into(),
+            expires: None,
         };
         sign_at(&creds, req, "20130524", "20130524T000000Z")[0].1.rsplit('=').next().unwrap().to_string()
     }
-    fn get<'a>(path: &'a str, query: &'a str, range: Option<&'a str>) -> Request<'a> {
-        Request { method: "GET", host: "examplebucket.s3.amazonaws.com", path, query, range, payload_sha256: EMPTY_SHA256 }
+    fn get<'a>(path: &'a str, query: &'a str, extra: &'a [(&'a str, &'a str)]) -> Request<'a> {
+        Request { method: "GET", host: "examplebucket.s3.amazonaws.com", path, query, payload_sha256: EMPTY_SHA256, region: "us-east-1", service: "s3", extra }
     }
 
     /// Worked examples from the S3 documentation, "Signature Calculations for the Authorization Header".
     #[test]
     fn aws_published_vectors() {
-        assert_eq!(sig(&get("/test.txt", "", Some("bytes=0-9"))), "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41");
-        assert_eq!(sig(&get("/", "max-keys=2&prefix=J", None)), "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7");
-        assert_eq!(sig(&get("/", "lifecycle", None)), "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543");
+        assert_eq!(sig(&get("/test.txt", "", &[("range", "bytes=0-9")])), "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41");
+        assert_eq!(sig(&get("/", "max-keys=2&prefix=J", &[])), "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7");
+        assert_eq!(sig(&get("/", "lifecycle", &[])), "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543");
     }
 
     #[test]
@@ -150,7 +155,7 @@ mod tests {
 
     #[test]
     fn equivalent_encodings_sign_the_same() {
-        assert_eq!(sig(&get("/b/date=2024-01-01/x", "", None)), sig(&get("/b/date%3D2024-01-01/x", "", None)));
-        assert_eq!(sig(&get("/", "prefix=a/b&list-type=2", None)), sig(&get("/", "list-type=2&prefix=a%2Fb", None)));
+        assert_eq!(sig(&get("/b/date=2024-01-01/x", "", &[])), sig(&get("/b/date%3D2024-01-01/x", "", &[])));
+        assert_eq!(sig(&get("/", "prefix=a/b&list-type=2", &[])), sig(&get("/", "list-type=2&prefix=a%2Fb", &[])));
     }
 }

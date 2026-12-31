@@ -35,37 +35,46 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     h.finish().as_ref().try_into().unwrap()
 }
 
-pub fn hash_subleaf(algo: HashAlgo, m: &LeafMeta, raw: &[u8]) -> [u8; 32] {
-    let s_b = (m.abs_start as u64).to_le_bytes();
-    let e_b = (m.abs_end as u64).to_le_bytes();
-    let rg_b = m.rg.to_le_bytes();
-    let sub_b = m.sub_idx.to_le_bytes();
-    match algo {
-        HashAlgo::Sha256 => {
-            let mut h = Context::new(&SHA256);
-            h.update(&[0x00]);
-            h.update(&s_b);
-            h.update(&e_b);
-            h.update(&rg_b);
-            h.update(&sub_b);
-            h.update(m.column.as_bytes());
-            h.update(&[0x00]);
-            h.update(raw);
-            h.finish().as_ref().try_into().unwrap()
-        }
-        HashAlgo::Blake3 => {
-            let mut h = blake3::Hasher::new();
-            h.update(&[0x00]);
-            h.update(&s_b);
-            h.update(&e_b);
-            h.update(&rg_b);
-            h.update(&sub_b);
-            h.update(m.column.as_bytes());
-            h.update(&[0x00]);
-            h.update(raw);
-            *h.finalize().as_bytes()
+/// Hash of one leaf, fed piece by piece. Covers the leaf's place and label as well as its bytes.
+#[allow(clippy::large_enum_variant)] // short-lived, one at a time, and the default algorithm should not allocate
+pub enum LeafHasher {
+    Sha256(Context),
+    Blake3(Box<blake3::Hasher>),
+}
+
+impl LeafHasher {
+    pub fn new(algo: HashAlgo, m: &LeafMeta) -> Self {
+        let mut h = match algo {
+            HashAlgo::Sha256 => Self::Sha256(Context::new(&SHA256)),
+            HashAlgo::Blake3 => Self::Blake3(Box::default()),
+        };
+        h.update(&[0x00]);
+        h.update(&(m.abs_start as u64).to_le_bytes());
+        h.update(&(m.abs_end as u64).to_le_bytes());
+        h.update(&m.rg.to_le_bytes());
+        h.update(&m.sub_idx.to_le_bytes());
+        h.update(m.column.as_bytes());
+        h.update(&[0x00]);
+        h
+    }
+    pub fn update(&mut self, data: &[u8]) {
+        match self {
+            Self::Sha256(h) => h.update(data),
+            Self::Blake3(h) => { h.update(data); }
         }
     }
+    pub fn finish(self) -> [u8; 32] {
+        match self {
+            Self::Sha256(h) => h.finish().as_ref().try_into().unwrap(),
+            Self::Blake3(h) => *h.finalize().as_bytes(),
+        }
+    }
+}
+
+pub fn hash_subleaf(algo: HashAlgo, m: &LeafMeta, raw: &[u8]) -> [u8; 32] {
+    let mut h = LeafHasher::new(algo, m);
+    h.update(raw);
+    h.finish()
 }
 
 pub fn hash_node(algo: HashAlgo, left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {

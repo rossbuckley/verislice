@@ -53,6 +53,11 @@ pub fn encode_key(key: &str) -> String {
     uri_encode(key.as_bytes(), true)
 }
 
+/// Upstream URL of an object.
+pub fn encode_url(base: &str, key: &str) -> String {
+    format!("{}/{}", base, encode_key(key))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ByteRange {
     /// No usable Range header. RFC 9110 says to ignore malformed and unsupported ones and send everything.
@@ -117,6 +122,110 @@ fn xml_escape(s: &str) -> String {
 
 pub fn error_xml(code: &str, message: &str) -> String {
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{}</Code><Message>{}</Message></Error>", xml_escape(code), xml_escape(message))
+}
+
+/// Call `on_end` for every element as it closes, with the local names from the root down to it and its text.
+pub fn walk_xml(xml: &str, mut on_end: impl FnMut(&[&[u8]], String)) -> Result<(), String> {
+    use quick_xml::events::Event;
+    let mut r = quick_xml::Reader::from_str(xml);
+    let (mut path, mut text): (Vec<Vec<u8>>, String) = Default::default();
+    loop {
+        match r.read_event().map_err(|e| e.to_string())? {
+            Event::Start(e) => {
+                path.push(e.local_name().as_ref().to_vec());
+                if path.len() > 16 { return Err("XML nested too deeply".into()); }
+                text.clear();
+            }
+            Event::Text(t) => text.push_str(&t.decode().map_err(|e| e.to_string())?),
+            Event::CData(t) => text.push_str(&String::from_utf8_lossy(&t)),
+            Event::GeneralRef(g) => {
+                if let Some(c) = g.resolve_char_ref().map_err(|e| e.to_string())? {
+                    text.push(c);
+                } else {
+                    let name = g.decode().map_err(|e| e.to_string())?;
+                    text.push_str(quick_xml::escape::resolve_predefined_entity(&name).ok_or("unknown XML entity")?);
+                }
+            }
+            Event::End(_) => {
+                let names: Vec<&[u8]> = path.iter().map(Vec::as_slice).collect();
+                on_end(&names, std::mem::take(&mut text));
+                path.pop();
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if path.is_empty() { Ok(()) } else { Err("XML is truncated".into()) }
+}
+
+/// Text of the first `<root><name>` element.
+pub fn xml_field(xml: &str, name: &str) -> Option<String> {
+    let mut found = None;
+    walk_xml(xml, |path, val| if path.len() == 2 && path[1] == name.as_bytes() && found.is_none() { found = Some(val) }).ok()?;
+    found
+}
+
+/// One part of a multipart upload.
+///
+/// The gateway keeps no state between the requests of an upload, which may reach different replicas. Instead
+/// the ETag it returns for a part carries what it needs to know, and S3 clients send all ETags back at the end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub number: u32,
+    pub sha256: [u8; 32],
+    pub size: usize,
+    /// What storage called the part.
+    pub upstream_etag: String,
+}
+
+impl Part {
+    pub fn etag(&self) -> String {
+        format!("{}-{}-{}", to_hex(&self.sha256), self.size, self.upstream_etag)
+    }
+
+    fn from_etag(number: u32, etag: &str) -> Option<Self> {
+        let mut f = etag.trim().trim_matches('"').splitn(3, '-');
+        let sha256 = from_hex(f.next()?).ok()?.try_into().ok()?;
+        let size = f.next()?.parse().ok()?;
+        let upstream_etag = f.next().filter(|e| usable_etag(e))?.to_string();
+        Some(Self { number, sha256, size, upstream_etag })
+    }
+}
+
+/// Whether an ETag from storage can be embedded in ours.
+pub fn usable_etag(e: &str) -> bool {
+    !e.is_empty() && e.len() <= 256 && e.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_=+/.:".contains(&b))
+}
+
+/// Parse a CompleteMultipartUpload body. The error is an S3 error code.
+pub fn parse_complete(xml: &str) -> Result<Vec<Part>, &'static str> {
+    let (mut parts, mut number, mut etag) = (Vec::new(), None, String::new());
+    walk_xml(xml, |path, val| match path {
+        [_, b"Part", b"PartNumber"] => number = val.trim().parse::<u32>().ok(),
+        [_, b"Part", b"ETag"] => etag = val,
+        [_, b"Part"] => parts.push(number.take().map(|n| (n, std::mem::take(&mut etag)))),
+        _ => {}
+    })
+    .map_err(|_| "MalformedXML")?;
+    let parts: Vec<(u32, String)> = parts.into_iter().collect::<Option<_>>().ok_or("MalformedXML")?;
+    if parts.is_empty() || parts.len() > 10_000 { return Err("MalformedXML"); }
+    if !parts.is_sorted_by(|a, b| a.0 < b.0) { return Err("InvalidPartOrder"); }
+    parts.into_iter().map(|(n, e)| Part::from_etag(n, &e)).collect::<Option<_>>().ok_or("InvalidPart")
+}
+
+/// The body to complete the upload with at the storage end.
+pub fn render_complete(parts: &[Part]) -> String {
+    let mut x = String::from("<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">");
+    for p in parts { x.push_str(&format!("<Part><PartNumber>{}</PartNumber><ETag>&quot;{}&quot;</ETag></Part>", p.number, xml_escape(&p.upstream_etag))); }
+    x + "</CompleteMultipartUpload>"
+}
+
+/// `<root><Bucket/><Key/>...` as S3 answers when an upload is created or completed.
+pub fn upload_xml(root: &str, key: &str, extra: &[(&str, &str)]) -> String {
+    let (bucket, name) = key.split_once('/').unwrap_or((key, ""));
+    let mut x = format!("<{} xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>{}</Bucket><Key>{}</Key>", root, xml_escape(bucket), xml_escape(name));
+    for (k, v) in extra { x.push_str(&format!("<{}>{}</{}>", k, xml_escape(v), k)); }
+    x + &format!("</{}>", root)
 }
 
 #[derive(Default)]
@@ -201,52 +310,23 @@ impl ListParams {
 ///
 /// Upstream ETags are dropped: they describe raw bytes, while the gateway's own ETags depend on the scope.
 pub fn filter_listing(xml: &str, p: &ListParams, tok: &Token) -> Result<String, String> {
-    use quick_xml::events::Event;
-    let mut r = quick_xml::Reader::from_str(xml);
-    let (mut path, mut text): (Vec<Vec<u8>>, String) = Default::default();
     let (mut out, mut cur, mut encoded, mut truncated) = (Listing::default(), Entry::default(), false, false);
     let mut raw_prefixes = Vec::new();
-    loop {
-        match r.read_event().map_err(|e| e.to_string())? {
-            Event::Start(e) => {
-                path.push(e.local_name().as_ref().to_vec());
-                if path.len() > 16 { return Err("listing nested too deeply".into()); }
-                text.clear();
-            }
-            Event::Text(t) => text.push_str(&t.decode().map_err(|e| e.to_string())?),
-            Event::CData(t) => text.push_str(&String::from_utf8_lossy(&t)),
-            Event::GeneralRef(g) => {
-                if let Some(c) = g.resolve_char_ref().map_err(|e| e.to_string())? {
-                    text.push(c);
-                } else {
-                    let name = g.decode().map_err(|e| e.to_string())?;
-                    text.push_str(quick_xml::escape::resolve_predefined_entity(&name).ok_or("unknown XML entity")?);
-                }
-            }
-            Event::End(_) => {
-                let names: Vec<&[u8]> = path.iter().skip(1).map(Vec::as_slice).collect();
-                let val = std::mem::take(&mut text);
-                match names.as_slice() {
-                    [b"Contents", b"Key"] => cur.key = val,
-                    [b"Contents", b"Size"] => cur.size = val,
-                    [b"Contents", b"LastModified"] => cur.modified = val,
-                    [b"Contents", b"StorageClass"] => cur.class = val,
-                    [b"Contents"] => out.entries.push(std::mem::take(&mut cur)),
-                    [b"CommonPrefixes", b"Prefix"] => raw_prefixes.push(val),
-                    [b"EncodingType"] => encoded = val == "url",
-                    [b"IsTruncated"] => truncated = val == "true",
-                    [b"NextContinuationToken"] => out.next = Some(val),
-                    _ => {}
-                }
-                path.pop();
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-    if !path.is_empty() { return Err("listing is truncated".into()); }
+    walk_xml(xml, |path, val| match path {
+        [_, b"Contents", b"Key"] => cur.key = val,
+        [_, b"Contents", b"Size"] => cur.size = val,
+        [_, b"Contents", b"LastModified"] => cur.modified = val,
+        [_, b"Contents", b"StorageClass"] => cur.class = val,
+        [_, b"Contents"] => out.entries.push(std::mem::take(&mut cur)),
+        [_, b"CommonPrefixes", b"Prefix"] => raw_prefixes.push(val),
+        [_, b"EncodingType"] => encoded = val == "url",
+        [_, b"IsTruncated"] => truncated = val == "true",
+        [_, b"NextContinuationToken"] => out.next = Some(val),
+        _ => {}
+    })?;
     // Decide on decoded names. Doing it on the encoded form would judge a different key than the one served.
-    let dec = |s: String| if encoded { percent_decode(&s) } else { s };
+    // S3 writes a space as `+` here, and a plus sign as `%2B`.
+    let dec = |s: String| if encoded { percent_decode(&s.replace('+', " ")) } else { s };
     out.entries = out.entries.into_iter().map(|e| Entry { key: dec(e.key), ..e }).collect();
     out.entries.retain(|e| !e.key.is_empty() && !e.key.ends_with(".vslice") && in_scope(tok, &p.bucket, &e.key));
     out.prefixes = raw_prefixes.into_iter().map(dec).filter(|c| tok.overlaps_prefix(&format!("{}/{}", p.bucket, c))).collect();
@@ -367,14 +447,30 @@ mod tests {
     }
 
     #[test]
+    fn part_etags_survive_the_round_trip_through_a_client() {
+        let p = |number| Part { number, sha256: [number as u8; 32], size: 5 << 20, upstream_etag: "d41d8-1=".into() };
+        let xml = |ps: &[Part]| ps.iter().fold(String::from("<C xmlns='x'>"), |x, p| {
+            x + &format!("<Part><ETag>&#34;{}&quot;</ETag><ChecksumCRC32>AA==</ChecksumCRC32><PartNumber>{}</PartNumber></Part>", p.etag(), p.number)
+        }) + "</C>";
+        assert_eq!(parse_complete(&xml(&[p(1), p(7)])).unwrap(), [p(1), p(7)]);
+        assert_eq!(parse_complete(&xml(&[p(2), p(1)])), Err("InvalidPartOrder"));
+        assert_eq!(parse_complete(&xml(&[p(1), p(1)])), Err("InvalidPartOrder"));
+        for bad in ["<C></C>", "<C><Part></Part></C>", "<C><Part>", "x"] { assert_eq!(parse_complete(bad), Err("MalformedXML"), "{bad}"); }
+        for etag in ["", "abc", "ab-1-x", &format!("{}-1-", "00".repeat(32)), &format!("{}-1-a&lt;b", "00".repeat(32)), &format!("{}-x-a", "00".repeat(32))] {
+            assert_eq!(parse_complete(&format!("<C><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></C>")), Err("InvalidPart"), "{etag}");
+        }
+        assert_eq!(xml_field(&upload_xml("R", "b/a&b", &[("UploadId", "<1>")]), "UploadId").as_deref(), Some("<1>"));
+    }
+
+    #[test]
     fn upstream_listing_shows_only_what_is_in_scope() {
         let xml = "<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>true</IsTruncated><NextContinuationToken>n&amp;1</NextContinuationToken>\
-            <Contents><Key>pub/a%26b</Key><ETag>x</ETag><Size>1</Size></Contents><Contents><Key>pub/a%26b.vslice</Key></Contents>\
+            <Contents><Key>pub/a%26b+c%2Bd</Key><ETag>x</ETag><Size>1</Size></Contents><Contents><Key>pub/a%26b+c%2Bd.vslice</Key></Contents>\
             <Contents><Key>secret/k</Key></Contents><CommonPrefixes><Prefix>pub/d/</Prefix></CommonPrefixes>\
             <CommonPrefixes><Prefix>secret/</Prefix></CommonPrefixes></ListBucketResult>";
         let p = ListParams::parse("/b/", "list-type=2&delimiter=%2F").unwrap();
         let out = filter_listing(xml, &p, &tok("b/pub/")).unwrap();
-        assert_eq!((keys(&out), groups(&out)), (vec!["pub/a&amp;b"], vec!["pub/d/"]));
+        assert_eq!((keys(&out), groups(&out)), (vec!["pub/a&amp;b c+d"], vec!["pub/d/"]));
         assert!(!out.contains("secret") && !out.contains("ETag") && out.contains("<KeyCount>2<") && out.contains("n&amp;1"));
         assert!(filter_listing("<ListBucketResult><Contents>", &p, &tok("*")).is_err());
         assert!(ListParams::parse("/b", "list-type=2&prefix=../x/").is_none());

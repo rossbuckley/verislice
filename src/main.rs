@@ -2,15 +2,19 @@
 
 mod audit;
 mod cache;
+mod creds;
 mod crypto;
+mod limits;
 mod metrics;
 mod parquet;
 mod pipeline;
 mod s3;
 mod server;
 mod sidecar;
+mod signer;
 mod sigv4;
 mod token;
+mod upload;
 mod upstream;
 
 use std::collections::HashMap;
@@ -22,18 +26,23 @@ use std::time::Duration;
 
 use crypto::{ed25519, load_seed_file, parse_public_key, sha256_bytes, to_hex, HashAlgo};
 use server::{AppState, MemoryBudget, ProxyMode};
+use signer::OwnerSigner;
 
 const USAGE: &str = "\
 verislice: verified, column-scoped, audited reads from untrusted storage
 
 Keys, tokens and sealing
   verislice keygen <out.key>
-  verislice pubkey <in.key>
-  verislice mint --key-file <owner.key> --scope <root:HEX|prefix:BUCKET/PATH/|prefix:*> --cols <csv|*>
-                 [--perms r|w|rw] [--ttl SECONDS] [--id ID]
-  verislice seal <in.parquet|in.safetensors> <out.vslice> --key-file <owner.key>
+  verislice pubkey <KEY>
+  verislice mint --key-file <KEY> --scope <root:HEX|prefix:BUCKET/PATH/|prefix:*> --cols <csv|*>
+                 [--perms r|w|rw] [--ttl SECONDS] [--customer NAME] [--id ID]
+  verislice seal <in.parquet|in.safetensors> <out.vslice> --key-file <KEY>
                  [--object BUCKET/KEY] [--blake3] [--chunk-kb 1024]
   verislice verify-log <log> [<newer log> ...] <proxy_pk_hex>
+
+  KEY is a file from `keygen`, `awskms:<key id, ARN or alias>` for an Ed25519 key in AWS KMS, or
+  `exec:<program>` for one held elsewhere. The program is run as `<program> pubkey`, which prints the public
+  key in hex, and as `<program> sign`, which reads a message in hex and prints its Ed25519 signature in hex.
 
 Gateways
   verislice serve-s3 <upstream_base_url> [port] --owner-pk <hex>[,<hex>...] [options]
@@ -42,7 +51,8 @@ Gateways
   Every option can also be set as VERISLICE_<NAME>, e.g. VERISLICE_OWNER_PK.
   --bind ADDR              listen address (127.0.0.1)
   --sidecar-dir DIR        read sidecars from DIR instead of next to the objects
-  --sealer-key FILE        accept PUTs from tokens with write permission, sealing them with this key
+  --upstream-auth aws      sign with the standard AWS credential chain (roles, IRSA, ECS, EC2), renewed automatically
+  --sealer-key KEY         accept uploads from tokens with write permission, sealing them with this key
   --require-binding        refuse sidecars that are not sealed for one specific object
   --proxy-key FILE         key that signs the audit log (created next to the log if missing)
   --audit-log FILE         (verislice_audit.jsonl); one per process
@@ -51,12 +61,16 @@ Gateways
   --revocation-file FILE   (verislice_revoked.txt); replicas may share one
   --admin-token TOKEN      enables /__stats, /__metrics and /__revoke/<id> for `Authorization: Bearer TOKEN`
   --cache-mb N             sidecar cache (256)
-  --sidecar-ttl SECONDS    how long to trust a cached sidecar (60)
+  --sidecar-ttl SECONDS    how long to use a cached sidecar before checking for a newer one (5, 0 = always check)
   --block-cache-mb N       cache of verified leaves for small reads (256, 0 = off)
   --memory-mb N            memory for in-flight segments (512)
   --max-connections N      (10000)
-  --max-put-mb N           largest upload (512)
-  --put-concurrency N      uploads sealed at once (4)
+  --max-put-mb N           largest single PUT or part (512)
+  --upload-memory-mb N     memory for uploads in progress (1024)
+  --limit-rps N            requests per second for each customer: the part of a token id before the first `:`
+  --limit-mb-per-sec N     bandwidth for each customer
+  --limit-concurrency N    requests in progress for each customer
+  --limits-file FILE       JSON overrides, e.g. {\"acme\": {\"rps\": 500, \"mb_per_sec\": 200, \"concurrency\": 64}}
   --blake3                 seal uploads with BLAKE3
   --demo                   public demo keys, open control endpoints, loopback only. Never for real data.
 
@@ -66,10 +80,10 @@ Diagnostics
 
 /// Flags that stand alone; all others take a value.
 const SWITCHES: [&str; 5] = ["blake3", "demo", "audit-fsync", "require-binding", "help"];
-const VALUES: [&str; 24] = [
+const VALUES: [&str; 30] = [
     "key-file", "scope", "cols", "perms", "ttl", "id", "object", "chunk-kb", "owner-pk", "bind", "sidecar-dir", "sealer-key", "proxy-key", "audit-log",
     "audit-rotate-mb", "revocation-file", "admin-token", "cache-mb", "sidecar-ttl", "block-cache-mb", "memory-mb", "max-connections", "max-put-mb",
-    "put-concurrency",
+    "upload-memory-mb", "upstream-auth", "customer", "limit-rps", "limit-mb-per-sec", "limit-concurrency", "limits-file",
 ];
 
 struct Args {
@@ -130,10 +144,10 @@ fn random_token_id() -> String {
     format!("cap_{}", to_hex(&seed[..8]))
 }
 
-fn seal(a: &Args) -> Result<(), String> {
-    let seed = match a.get("key-file") {
-        Some(p) => load_seed_file(Path::new(&p))?,
-        None if a.on("demo") => demo_owner_seed(),
+async fn seal(a: &Args) -> Result<(), String> {
+    let owner = match a.get("key-file") {
+        Some(k) => OwnerSigner::open(&k).await?,
+        None if a.on("demo") => OwnerSigner::local(&demo_owner_seed()),
         None => return Err("missing --key-file (or --demo to seal with the public demo key)".into()),
     };
     let object = match a.get("object") {
@@ -143,7 +157,7 @@ fn seal(a: &Args) -> Result<(), String> {
     let algo = if a.on("blake3") { HashAlgo::Blake3 } else { HashAlgo::Sha256 };
     let chunk_kb: usize = a.num("chunk-kb", 1024)?;
     if !(1..=65_536).contains(&chunk_kb) { return Err("--chunk-kb must be between 1 and 65536".into()); }
-    sidecar::seal_file(Path::new(a.at(1, "input file")?), Path::new(a.at(2, "output sidecar")?), &seed, chunk_kb * 1024, algo, object)
+    sidecar::seal_file(Path::new(a.at(1, "input file")?), Path::new(a.at(2, "output sidecar")?), &owner, chunk_kb * 1024, algo, object).await
 }
 
 /// Load the audit signing key, creating it on first use.
@@ -158,7 +172,7 @@ fn proxy_seed(a: &Args, audit_log: &Path, demo: bool) -> Result<[u8; 32], String
     load_seed_file(&path)
 }
 
-fn serve(a: &Args, s3_mode: bool) -> Result<(), String> {
+async fn serve(a: &Args, s3_mode: bool) -> Result<(), String> {
     let demo = a.on("demo");
     let owners: Vec<[u8; 32]> = match a.get("owner-pk") {
         Some(_) if demo => return Err("--demo trusts a public key pair, so it cannot be combined with --owner-pk".into()),
@@ -171,8 +185,11 @@ fn serve(a: &Args, s3_mode: bool) -> Result<(), String> {
     let port_at = if s3_mode { 2 } else { 3 };
     let port: u16 = a.pos.get(port_at).map_or(Ok(8789), |p| p.parse().map_err(|_| format!("not a port: {}", p)))?;
 
-    let sealer_seed = a.get("sealer-key").or_else(|| std::env::var("VERISLICE_SEALER_KEY_FILE").ok()).map(|p| load_seed_file(Path::new(&p))).transpose()?;
-    if sealer_seed.is_some_and(|s| !owners.contains(&ed25519::pubkey(&s))) {
+    let sealer = match a.get("sealer-key").or_else(|| std::env::var("VERISLICE_SEALER_KEY_FILE").ok()) {
+        Some(k) => Some(OwnerSigner::open(&k).await?),
+        None => None,
+    };
+    if sealer.as_ref().is_some_and(|s| !owners.contains(&s.public_key())) {
         return Err("--sealer-key does not belong to any --owner-pk, so this gateway could not read its own uploads".into());
     }
 
@@ -199,21 +216,24 @@ fn serve(a: &Args, s3_mode: bool) -> Result<(), String> {
     let addr = SocketAddr::new(ip, port);
     let banner = format!(
         "VERISLICE v{} READY http://{} | mode={} | demo={} | write_sealing={} | upstream={}",
-        env!("CARGO_PKG_VERSION"), addr, a.pos[0], demo, sealer_seed.is_some(), target
+        env!("CARGO_PKG_VERSION"), addr, a.pos[0], demo, sealer.is_some(), target
     );
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let upstream = upstream::UpstreamClient::new(a.get("upstream-auth").as_deref())?;
+    upstream.check_credentials().await?;
+    let limit = limits::Limit { rps: a.num("limit-rps", 0.0)?, mb_per_sec: a.num("limit-mb-per-sec", 0.0)?, concurrency: a.num("limit-concurrency", 0)? };
     let max_conns = a.num("max-connections", 10_000usize)?.max(1);
     let state = AppState {
         mode,
-        upstream: upstream::UpstreamClient::new_from_env()?,
-        sidecars: cache::SidecarCache::new(a.num::<u64>("cache-mb", 256)?.saturating_mul(mb), Duration::from_secs(a.num("sidecar-ttl", 60)?)),
+        upstream,
+        sidecars: cache::SidecarCache::new(a.num::<u64>("cache-mb", 256)?.saturating_mul(mb), Duration::from_secs(a.num("sidecar-ttl", 5)?)),
         blocks: cache::BlockCache::new(a.num::<u64>("block-cache-mb", 256)?.saturating_mul(mb)),
         tokens: token::TokenVerifier::new(owners.clone()),
         owners,
         revoked: token::RevocationList::open(a.get("revocation-file").unwrap_or_else(|| "verislice_revoked.txt".into()).into())?,
         demo_seed: demo.then(demo_owner_seed),
         admin_token_hash: a.get("admin-token").map(|t| sha256_bytes(t.as_bytes())),
-        sealer_seed,
+        sealer,
         seal_algo: if a.on("blake3") { HashAlgo::Blake3 } else { HashAlgo::Sha256 },
         require_binding: a.on("require-binding"),
         max_put: a.num("max-put-mb", 512usize)?.saturating_mul(mb as usize),
@@ -222,17 +242,17 @@ fn serve(a: &Args, s3_mode: bool) -> Result<(), String> {
         metrics: metrics::Metrics::default(),
         memory: MemoryBudget::new(a.num("memory-mb", 512usize)?.saturating_mul(mb as usize)),
         hash_slots: tokio::sync::Semaphore::new(cpus),
-        put_slots: tokio::sync::Semaphore::new(a.num("put-concurrency", 4usize)?.max(1)),
-        put_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+        upload_memory: MemoryBudget::new(a.num("upload-memory-mb", 1024usize)?.saturating_mul(mb as usize)),
+        put_locks: upload::KeyLocks::default(),
+        limiter: limits::Limiter::open(limit, a.get("limits-file").map(PathBuf::from))?,
         attack: AtomicU8::new(0),
         draining: AtomicBool::new(false),
         anon_receipts: (AtomicU64::new(0), AtomicU64::new(0)),
     };
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
-    rt.block_on(server::serve(Arc::new(state), addr, max_conns, banner))
+    server::serve(Arc::new(state), addr, max_conns, banner).await
 }
 
-fn run() -> Result<(), String> {
+async fn run() -> Result<(), String> {
     let a = Args::parse(std::env::args().skip(1))?;
     if a.on("help") { println!("{}", USAGE); return Ok(()); }
     match a.at(0, "command")? {
@@ -248,20 +268,26 @@ fn run() -> Result<(), String> {
             println!("{{\"key_file\":{},\"owner_pk\":\"{}\"}}", audit::json_str(&path.to_string_lossy()), to_hex(&ed25519::pubkey(&seed)));
             Ok(())
         }
-        "pubkey" => { println!("{}", to_hex(&ed25519::pubkey(&load_seed_file(Path::new(a.at(1, "key file")?))?))); Ok(()) }
+        "pubkey" => { println!("{}", to_hex(&OwnerSigner::open(a.at(1, "key")?).await?.public_key())); Ok(()) }
         "mint" => {
-            let seed = load_seed_file(Path::new(&a.need("key-file")?))?;
+            let owner = OwnerSigner::open(&a.need("key-file")?).await?;
             let (scope, perms) = (a.need("scope")?, a.get("perms").unwrap_or_else(|| "r".into()));
             let cols = if perms == "w" { a.get("cols").unwrap_or_default() } else { a.need("cols")? };
-            let id = a.get("id").unwrap_or_else(random_token_id);
-            let (tok, exp) = token::mint(&seed, &token::Mint { id: &id, ttl: a.num("ttl", 600)?, scope: &scope, perms: &perms, cols: &cols })?;
+            let mut id = a.get("id").unwrap_or_else(random_token_id);
+            if let Some(c) = a.get("customer") {
+                if c.is_empty() || c.contains(':') { return Err("--customer cannot be empty or contain ':'".into()); }
+                id = format!("{}:{}", c, id);
+            }
+            let new = token::prepare(&token::Mint { id: &id, ttl: a.num("ttl", 600)?, scope: &scope, perms: &perms, cols: &cols })?;
+            let (sig, exp) = (owner.sign(new.message.as_bytes()).await?, new.exp);
+            let tok = new.with(&sig);
             println!(
                 "{{\"token_id\":\"{}\",\"exp\":{},\"scope\":{},\"perms\":\"{}\",\"cols\":{},\"token\":{}}}",
                 id, exp, audit::json_str(&scope), perms, audit::json_str(&cols), audit::json_str(&tok)
             );
             Ok(())
         }
-        "seal" | "seal-safetensors" => seal(&a),
+        "seal" | "seal-safetensors" => seal(&a).await,
         "verify-log" => {
             let (pk, logs) = a.pos[1..].split_last().filter(|(_, l)| !l.is_empty()).ok_or("usage: verislice verify-log <log> [<newer log> ...] <proxy_pk_hex>")?;
             let logs: Vec<PathBuf> = logs.iter().map(PathBuf::from).collect();
@@ -269,14 +295,15 @@ fn run() -> Result<(), String> {
             println!("SIGNED AUDIT CHAIN VALID: {} receipts (SHA-256 + Ed25519 OK) | head={}", n, head);
             Ok(())
         }
-        "serve-remote" => serve(&a, false),
-        "serve-s3" => serve(&a, true),
+        "serve-remote" => serve(&a, false).await,
+        "serve-s3" => serve(&a, true).await,
         other => Err(format!("unknown command {}\n\n{}", other, USAGE)),
     }
 }
 
 fn main() {
-    if let Err(e) = run() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("async runtime");
+    if let Err(e) = rt.block_on(run()) {
         eprintln!("verislice: {}", e);
         std::process::exit(1);
     }
