@@ -1,6 +1,6 @@
 [package]
 name = "verislice"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Async HTTP/2 streaming S3 gateway with hardware SHA-256/BLAKE3 sub-object verification and bounded sidecar caching"

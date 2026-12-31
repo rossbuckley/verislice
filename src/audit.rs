@@ -1,5 +1,3 @@
-//! Ed25519 capability tokens and SHA-256 hash-chained, Ed25519-signed JSONL audit ledger.
-
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -7,9 +5,34 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use crate::crypto::{ed25519, from_hex, sha256_bytes, to_hex};
 
+#[derive(Clone, Debug)]
+pub enum TokenScope {
+    Root(String),
+    Prefix(String),
+}
+
 pub struct ParsedToken {
     pub token_id: String,
+    pub scope: TokenScope,
     pub allowed_cols: Vec<String>,
+}
+
+impl ParsedToken {
+    pub fn allows_object(&self, obj_key: &str, root_hex: &str) -> bool {
+        match &self.scope {
+            TokenScope::Root(r) => !root_hex.is_empty() && r == root_hex,
+            TokenScope::Prefix(pref) => pref == "*" || obj_key.starts_with(pref.as_str()),
+        }
+    }
+
+    pub fn allows_list_prefix(&self, full_prefix: &str) -> bool {
+        match &self.scope {
+            TokenScope::Root(_) => true,
+            TokenScope::Prefix(pref) => {
+                pref == "*" || full_prefix.starts_with(pref.as_str()) || pref.starts_with(full_prefix)
+            }
+        }
+    }
 }
 
 pub fn now_secs() -> u64 {
@@ -22,13 +45,41 @@ pub fn mint_capability_token(owner_seed: &[u8; 32], tok_id: &str, exp: u64, root
     format!("{}~{}", body, to_hex(&sig))
 }
 
-pub fn verify_capability_token(
+pub fn mint_capability_token_v2(owner_seed: &[u8; 32], tok_id: &str, exp: u64, scope_str: &str, cols_csv: &str) -> String {
+    let body = format!("{}~{}~{}~{}", tok_id, exp, scope_str, cols_csv);
+    let sig = ed25519::sign(owner_seed, format!("verislice.cap.v2|{}", body).as_bytes());
+    format!("v2~{}~{}", body, to_hex(&sig))
+}
+
+pub fn verify_capability_token_any(
     token: &str,
     owner_pk: &[u8; 32],
-    expected_root_hex: &str,
     revoked: &HashSet<String>,
 ) -> Result<ParsedToken, &'static str> {
     let p: Vec<&str> = token.split('~').collect();
+    if p.len() == 6 && p[0] == "v2" {
+        let Ok(sv) = from_hex(p[5]) else { return Err("INVALID_TOKEN_SIG"); };
+        if sv.len() != 64 { return Err("INVALID_TOKEN_SIG"); }
+        let sig: [u8; 64] = sv.try_into().unwrap();
+        let msg = format!("verislice.cap.v2|{}~{}~{}~{}", p[1], p[2], p[3], p[4]);
+        if !ed25519::verify(owner_pk, msg.as_bytes(), &sig) { return Err("INVALID_TOKEN_SIG"); }
+        let Ok(exp) = p[2].parse::<u64>() else { return Err("MALFORMED_TOKEN"); };
+        if now_secs() > exp { return Err("TOKEN_EXPIRED"); }
+        if revoked.contains(p[1]) { return Err("TOKEN_REVOKED"); }
+        let scope = if let Some(r) = p[3].strip_prefix("root:") {
+            TokenScope::Root(r.to_string())
+        } else if let Some(pref) = p[3].strip_prefix("prefix:") {
+            TokenScope::Prefix(pref.trim_start_matches('/').to_string())
+        } else {
+            return Err("MALFORMED_TOKEN");
+        };
+        return Ok(ParsedToken {
+            token_id: p[1].to_string(),
+            scope,
+            allowed_cols: p[4].split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        });
+    }
+
     if p.len() != 5 { return Err("MALFORMED_TOKEN"); }
     let Ok(sv) = from_hex(p[4]) else { return Err("INVALID_TOKEN_SIG"); };
     if sv.len() != 64 { return Err("INVALID_TOKEN_SIG"); }
@@ -36,12 +87,12 @@ pub fn verify_capability_token(
     if !ed25519::verify(owner_pk, format!("verislice.cap.v1|{}~{}~{}~{}", p[0], p[1], p[2], p[3]).as_bytes(), &sig) {
         return Err("INVALID_TOKEN_SIG");
     }
-    if p[2] != expected_root_hex { return Err("TOKEN_ROOT_MISMATCH"); }
     let Ok(exp) = p[1].parse::<u64>() else { return Err("MALFORMED_TOKEN"); };
     if now_secs() > exp { return Err("TOKEN_EXPIRED"); }
     if revoked.contains(p[0]) { return Err("TOKEN_REVOKED"); }
     Ok(ParsedToken {
         token_id: p[0].to_string(),
+        scope: TokenScope::Root(p[2].to_string()),
         allowed_cols: p[3].split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
     })
 }
@@ -61,18 +112,9 @@ impl SignedAuditLedger {
 
     #[allow(clippy::too_many_arguments)]
     pub fn append(
-        &mut self,
-        verdict: &str,
-        token_id: &str,
-        columns: &[String],
-        redacted: &[String],
-        req_s: usize,
-        req_e: usize,
-        bytes_fwd: usize,
-        bytes_remote: usize,
-        footer_scrubbed: usize,
-        verify_us: f64,
-        root: &[u8; 32],
+        &mut self, verdict: &str, token_id: &str, columns: &[String], redacted: &[String],
+        req_s: usize, req_e: usize, bytes_fwd: usize, bytes_remote: usize,
+        footer_scrubbed: usize, verify_us: f64, root: &[u8; 32],
     ) {
         let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
         let fmt = |xs: &[String]| xs.iter().map(|c| format!("\"{}\"", c)).collect::<Vec<_>>().join(",");
