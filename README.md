@@ -46,10 +46,10 @@ rustc --edition=2021 -O -C strip=symbols verislice.rs -o verislice
 ./verislice selftest
 
 ./verislice serve-remote demos/berkeley.vslice \
-  "[https://huggingface.co/datasets/lerobot/berkeley_gnm_recon/resolve/e2c7e12605d586ebceb85b363cb04e4a742372ca/data/chunk-000/file-000.parquet](https://huggingface.co/datasets/lerobot/berkeley_gnm_recon/resolve/e2c7e12605d586ebceb85b363cb04e4a742372ca/data/chunk-000/file-000.parquet)" 8789 &
+  "https://huggingface.co/datasets/lerobot/berkeley_gnm_recon/resolve/e2c7e12605d586ebceb85b363cb04e4a742372ca/data/chunk-000/file-000.parquet" 8789 &
 
-TOK=$(curl -s "[http://127.0.0.1:8789/__mint?cols=timestamp,episode_index](http://127.0.0.1:8789/__mint?cols=timestamp,episode_index)" | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
-duckdb -c "INSTALL httpfs; LOAD httpfs; SELECT COUNT(*) AS frames, COUNT(DISTINCT episode_index) AS episodes, ROUND(MAX(timestamp), 3) AS max_ts FROM read_parquet('[http://127.0.0.1:8789/tok/$TOK/data.parquet](http://127.0.0.1:8789/tok/$TOK/data.parquet)');"
+TOK=$(curl -s "http://127.0.0.1:8789/__mint?cols=timestamp,episode_index" | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
+duckdb -c "INSTALL httpfs; LOAD httpfs; SELECT COUNT(*) AS frames, COUNT(DISTINCT episode_index) AS episodes, ROUND(MAX(timestamp), 3) AS max_ts FROM read_parquet('http://127.0.0.1:8789/tok/$TOK/data.parquet');"
 ```
 
 ### Live Terminal Proof (`python3 demos/duckdb_robotics.py`)
