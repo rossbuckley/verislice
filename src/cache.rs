@@ -1,5 +1,3 @@
-//! Bounded byte-budget W-TinyLFU/LRU sidecar cache with single-flight deduplication.
-
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,6 +30,10 @@ impl SidecarCache {
             .try_get_with(key.to_string(), async move { loader().await.map(Arc::new) })
             .await
             .map_err(|e| (*e).clone())
+    }
+
+    pub async fn insert(&self, key: &str, vault: Arc<SidecarVault>) {
+        self.inner.insert(key.to_string(), vault).await;
     }
 
     pub async fn stats(&self) -> (u64, u64, u64) {

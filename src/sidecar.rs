@@ -1,8 +1,7 @@
-//! Sidecar sealing (v1 SHA-256 + v2 BLAKE3), verification, and memory-footprint accounting.
-
 use std::ffi::c_void;
+use std::fmt::Write as FmtWrite;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::thread;
@@ -42,22 +41,14 @@ pub struct SidecarVault {
 
 impl SidecarVault {
     pub fn approx_bytes(&self) -> usize {
-        let leaves_b: usize = self.leaves_meta.iter()
-            .map(|m| std::mem::size_of::<LeafMeta>() + m.column.capacity())
-            .sum();
-        let levels_b: usize = self.levels.iter()
-            .map(|lvl| std::mem::size_of::<Vec<[u8; 32]>>() + lvl.capacity() * 32)
-            .sum();
+        let leaves_b: usize = self.leaves_meta.iter().map(|m| std::mem::size_of::<LeafMeta>() + m.column.capacity()).sum();
+        let levels_b: usize = self.levels.iter().map(|lvl| std::mem::size_of::<Vec<[u8; 32]>>() + lvl.capacity() * 32).sum();
         std::mem::size_of::<Self>() + leaves_b + levels_b
     }
 
     pub fn covering_leaves(&self, req_s: usize, req_e: usize) -> Vec<LeafMeta> {
         let first = self.leaves_meta.partition_point(|m| m.abs_end <= req_s);
-        self.leaves_meta[first..]
-            .iter()
-            .take_while(|m| m.abs_start < req_e)
-            .cloned()
-            .collect()
+        self.leaves_meta[first..].iter().take_while(|m| m.abs_start < req_e).cloned().collect()
     }
 }
 
@@ -79,34 +70,23 @@ fn push_subchunked(leaves: &mut Vec<LeafMeta>, rg: i32, col: &str, ptype: i32, s
     }
 }
 
-fn write_sidecar_file(
-    sidecar_path: &Path,
-    algo: HashAlgo,
-    file_size: usize,
-    leaves_meta: &[LeafMeta],
-    leaf_hashes: &[[u8; 32]],
-    root: &[u8; 32],
-    owner_pk: &[u8; 32],
-    root_sig: &[u8; 64],
-) -> Result<u64, String> {
-    let mut f = File::create(sidecar_path).map_err(|e| e.to_string())?;
+fn format_sidecar_str(
+    algo: HashAlgo, file_size: usize, leaves_meta: &[LeafMeta], leaf_hashes: &[[u8; 32]],
+    root: &[u8; 32], owner_pk: &[u8; 32], root_sig: &[u8; 64],
+) -> String {
+    let mut out = String::with_capacity(leaves_meta.len() * 110 + 384);
     match algo {
-        HashAlgo::Sha256 => writeln!(f, "v=1").map_err(|e| e.to_string())?,
-        HashAlgo::Blake3 => {
-            writeln!(f, "v=2").map_err(|e| e.to_string())?;
-            writeln!(f, "hash=blake3").map_err(|e| e.to_string())?;
-        }
+        HashAlgo::Sha256 => { let _ = writeln!(out, "v=1"); }
+        HashAlgo::Blake3 => { let _ = writeln!(out, "v=2"); let _ = writeln!(out, "hash=blake3"); }
     }
-    writeln!(f, "file_size={}", file_size).map_err(|e| e.to_string())?;
-    writeln!(f, "root={}", to_hex(root)).map_err(|e| e.to_string())?;
-    writeln!(f, "owner_pk={}", to_hex(owner_pk)).map_err(|e| e.to_string())?;
-    writeln!(f, "root_sig={}", to_hex(root_sig)).map_err(|e| e.to_string())?;
+    let _ = writeln!(out, "file_size={}", file_size);
+    let _ = writeln!(out, "root={}", to_hex(root));
+    let _ = writeln!(out, "owner_pk={}", to_hex(owner_pk));
+    let _ = writeln!(out, "root_sig={}", to_hex(root_sig));
     for (m, h) in leaves_meta.iter().zip(leaf_hashes.iter()) {
-        writeln!(f, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            m.leaf_idx, m.rg, m.sub_idx, m.phys_type, m.column, m.abs_start, m.abs_end, to_hex(h)
-        ).map_err(|e| e.to_string())?;
+        let _ = writeln!(out, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", m.leaf_idx, m.rg, m.sub_idx, m.phys_type, m.column, m.abs_start, m.abs_end, to_hex(h));
     }
-    Ok(fs::metadata(sidecar_path).map_err(|e| e.to_string())?.len())
+    out
 }
 
 fn parallel_hash_leaves(algo: HashAlgo, data: &[u8], leaves_meta: &[LeafMeta]) -> Vec<[u8; 32]> {
@@ -115,9 +95,7 @@ fn parallel_hash_leaves(algo: HashAlgo, data: &[u8], leaves_meta: &[LeafMeta]) -
     thread::scope(|s| {
         let mut hs = Vec::with_capacity(n_threads);
         for slice in leaves_meta.chunks(batch) {
-            hs.push(s.spawn(move || {
-                slice.iter().map(|m| hash_subleaf(algo, m, &data[m.abs_start..m.abs_end])).collect::<Vec<_>>()
-            }));
+            hs.push(s.spawn(move || slice.iter().map(|m| hash_subleaf(algo, m, &data[m.abs_start..m.abs_end])).collect::<Vec<_>>()));
         }
         let mut all = Vec::with_capacity(leaves_meta.len());
         for h in hs { all.extend(h.join().unwrap()); }
@@ -125,15 +103,13 @@ fn parallel_hash_leaves(algo: HashAlgo, data: &[u8], leaves_meta: &[LeafMeta]) -
     })
 }
 
-pub fn seal_to_sidecar(pq_path: &Path, sidecar_path: &Path, owner_seed: &[u8; 32], algo: HashAlgo) -> Result<(), String> {
-    let file = File::open(pq_path).map_err(|e| e.to_string())?;
-    let mmap = Mmap::from_file(&file).map_err(|e| e.to_string())?;
-    let data = mmap.as_slice();
+pub fn seal_parquet_bytes(data: &[u8], owner_seed: &[u8; 32], algo: HashAlgo) -> Result<(String, SidecarVault, f64), String> {
     let file_size = data.len();
     if file_size < 12 || &data[..4] != b"PAR1" || &data[file_size - 4..] != b"PAR1" {
         return Err("Not a valid Parquet file".into());
     }
     let footer_len = u32::from_le_bytes(data[file_size - 8..file_size - 4].try_into().unwrap()) as usize;
+    if footer_len + 12 > file_size { return Err("Corrupt Parquet footer_len".into()); }
     let footer_start = file_size - 8 - footer_len;
 
     let mut reader = ThriftReader::new(&data[footer_start..file_size - 8]);
@@ -150,7 +126,7 @@ pub fn seal_to_sidecar(pq_path: &Path, sidecar_path: &Path, owner_seed: &[u8; 32
             push_subchunked(&mut leaves_meta, -1, &format!("__PARQUET_GAP_{}__", cur), -1, cur, g_end, SUB_CHUNK_SIZE);
             cur = g_end;
         }
-        let s = c.abs_start.max(cur); let e = c.abs_end.min(footer_start);
+        let (s, e) = (c.abs_start.max(cur), c.abs_end.min(footer_start));
         if e > s { push_subchunked(&mut leaves_meta, c.rg, &c.column, c.phys_type, s, e, SUB_CHUNK_SIZE); cur = e; }
     }
     if footer_start > cur {
@@ -170,19 +146,11 @@ pub fn seal_to_sidecar(pq_path: &Path, sidecar_path: &Path, owner_seed: &[u8; 32
     let root_sig = ed25519::sign(owner_seed, root_sign_msg(algo, file_size, &root_hex).as_bytes());
     let seal_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    let sc_sz = write_sidecar_file(sidecar_path, algo, file_size, &leaves_meta, &leaf_hashes, &root, &owner_pk, &root_sig)?;
-    println!(
-        "SEALED SIDECAR ({}): {} ({} B, {:.2}% of {:.2} MB source) | {} 64-KiB leaves in {:.1} ms ({:.2} GB/s) | root={}",
-        algo.as_str(), sidecar_path.display(), sc_sz, sc_sz as f64 / file_size as f64 * 100.0,
-        file_size as f64 / 1e6, leaves_meta.len(), seal_ms, (file_size as f64 / 1e9) / (seal_ms / 1000.0), root_hex
-    );
-    Ok(())
+    let text = format_sidecar_str(algo, file_size, &leaves_meta, &leaf_hashes, &root, &owner_pk, &root_sig);
+    Ok((text, SidecarVault { file_size, hash_algo: algo, leaves_meta, levels, root, owner_pk, root_sig }, seal_ms))
 }
 
-pub fn seal_safetensors_to_sidecar(st_path: &Path, sidecar_path: &Path, owner_seed: &[u8; 32], chunk_sz: usize, algo: HashAlgo) -> Result<(), String> {
-    let file = File::open(st_path).map_err(|e| e.to_string())?;
-    let mmap = Mmap::from_file(&file).map_err(|e| e.to_string())?;
-    let data = mmap.as_slice();
+pub fn seal_safetensors_bytes(data: &[u8], owner_seed: &[u8; 32], chunk_sz: usize, algo: HashAlgo) -> Result<(String, SidecarVault, f64), String> {
     let file_size = data.len();
     if file_size < 16 { return Err("File too small for SafeTensors".into()); }
     let header_len = u64::from_le_bytes(data[0..8].try_into().unwrap()) as usize;
@@ -211,30 +179,57 @@ pub fn seal_safetensors_to_sidecar(st_path: &Path, sidecar_path: &Path, owner_se
     let root_sig = ed25519::sign(owner_seed, root_sign_msg(algo, file_size, &root_hex).as_bytes());
     let seal_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    let sc_sz = write_sidecar_file(sidecar_path, algo, file_size, &leaves_meta, &leaf_hashes, &root, &owner_pk, &root_sig)?;
+    let text = format_sidecar_str(algo, file_size, &leaves_meta, &leaf_hashes, &root, &owner_pk, &root_sig);
+    Ok((text, SidecarVault { file_size, hash_algo: algo, leaves_meta, levels, root, owner_pk, root_sig }, seal_ms))
+}
+
+pub fn seal_auto_bytes(data: &[u8], owner_seed: &[u8; 32], algo: HashAlgo) -> Result<(String, SidecarVault, f64), String> {
+    if data.len() >= 12 && &data[..4] == b"PAR1" && &data[data.len() - 4..] == b"PAR1" {
+        seal_parquet_bytes(data, owner_seed, algo)
+    } else {
+        seal_safetensors_bytes(data, owner_seed, 1024 * 1024, algo)
+    }
+}
+
+pub fn seal_to_sidecar(pq_path: &Path, sidecar_path: &Path, owner_seed: &[u8; 32], algo: HashAlgo) -> Result<(), String> {
+    let file = File::open(pq_path).map_err(|e| e.to_string())?;
+    let mmap = Mmap::from_file(&file).map_err(|e| e.to_string())?;
+    let (text, vault, seal_ms) = seal_parquet_bytes(mmap.as_slice(), owner_seed, algo)?;
+    fs::write(sidecar_path, text.as_bytes()).map_err(|e| e.to_string())?;
     println!(
-        "SEALED SAFETENSORS ({}, {} KiB leaves): {} ({} B, {:.4}% of {:.2} GB) | {} leaves in {:.1} ms ({:.2} GB/s) | root={}",
-        algo.as_str(), chunk_sz / 1024, sidecar_path.display(), sc_sz, sc_sz as f64 / file_size as f64 * 100.0,
-        file_size as f64 / 1e9, leaves_meta.len(), seal_ms, (file_size as f64 / 1e9) / (seal_ms / 1000.0), root_hex
+        "SEALED SIDECAR ({}): {} ({} B, {:.2}% of {:.2} MB source) | {} 64-KiB leaves in {:.1} ms ({:.2} GB/s) | root={}",
+        algo.as_str(), sidecar_path.display(), text.len(), text.len() as f64 / vault.file_size as f64 * 100.0,
+        vault.file_size as f64 / 1e6, vault.leaves_meta.len(), seal_ms, (vault.file_size as f64 / 1e9) / (seal_ms / 1000.0), to_hex(&vault.root)
     );
     Ok(())
 }
 
-pub fn load_and_verify_sidecar(sidecar_path: &Path) -> Result<SidecarVault, String> {
-    let text = fs::read_to_string(sidecar_path).map_err(|e| e.to_string())?;
-    parse_sidecar_str(&text)
+pub fn seal_safetensors_to_sidecar(st_path: &Path, sidecar_path: &Path, owner_seed: &[u8; 32], chunk_sz: usize, algo: HashAlgo) -> Result<(), String> {
+    let file = File::open(st_path).map_err(|e| e.to_string())?;
+    let mmap = Mmap::from_file(&file).map_err(|e| e.to_string())?;
+    let (text, vault, seal_ms) = seal_safetensors_bytes(mmap.as_slice(), owner_seed, chunk_sz, algo)?;
+    fs::write(sidecar_path, text.as_bytes()).map_err(|e| e.to_string())?;
+    println!(
+        "SEALED SAFETENSORS ({}, {} KiB leaves): {} ({} B, {:.4}% of {:.2} GB) | {} leaves in {:.1} ms ({:.2} GB/s) | root={}",
+        algo.as_str(), chunk_sz / 1024, sidecar_path.display(), text.len(), text.len() as f64 / vault.file_size as f64 * 100.0,
+        vault.file_size as f64 / 1e9, vault.leaves_meta.len(), seal_ms, (vault.file_size as f64 / 1e9) / (seal_ms / 1000.0), to_hex(&vault.root)
+    );
+    Ok(())
 }
 
-pub fn parse_sidecar_str(text: &str) -> Result<SidecarVault, String> {
+pub fn load_and_verify_sidecar_pinned(sidecar_path: &Path, pinned_owner_pk: Option<&[u8; 32]>) -> Result<SidecarVault, String> {
+    let text = fs::read_to_string(sidecar_path).map_err(|e| e.to_string())?;
+    parse_sidecar_str_pinned(&text, pinned_owner_pk)
+}
+
+pub fn parse_sidecar_str_pinned(text: &str, pinned_owner_pk: Option<&[u8; 32]>) -> Result<SidecarVault, String> {
     let (mut file_size, mut root_hex, mut owner_pk_hex, mut root_sig_hex) = (0usize, String::new(), String::new(), String::new());
     let mut hash_algo = HashAlgo::Sha256;
     let (mut leaves_meta, mut leaf_hashes) = (Vec::new(), Vec::new());
 
     for line in text.lines() {
         if line.trim().is_empty() { continue; }
-        if let Some(v) = line.strip_prefix("v=") {
-            if v != "1" && v != "2" { return Err(format!("Unsupported sidecar version {}", v)); }
-        }
+        if let Some(v) = line.strip_prefix("v=") { if v != "1" && v != "2" { return Err(format!("Unsupported sidecar version {}", v)); } }
         else if let Some(v) = line.strip_prefix("hash=") { hash_algo = HashAlgo::from_str(v)?; }
         else if let Some(v) = line.strip_prefix("file_size=") { file_size = v.parse().map_err(|_| "Bad file_size")?; }
         else if let Some(v) = line.strip_prefix("root=") { root_hex = v.to_string(); }
@@ -261,6 +256,11 @@ pub fn parse_sidecar_str(text: &str) -> Result<SidecarVault, String> {
     let owner_pk: [u8; 32] = from_hex(&owner_pk_hex)?.try_into().map_err(|_| "Bad pk len")?;
     let root_sig: [u8; 64] = from_hex(&root_sig_hex)?.try_into().map_err(|_| "Bad sig len")?;
 
+    if let Some(expected_pk) = pinned_owner_pk {
+        if &owner_pk != expected_pk {
+            return Err("UNTRUSTED_OWNER_PK: Sidecar signer does not match pinned --owner-pk".into());
+        }
+    }
     if !ed25519::verify(&owner_pk, root_sign_msg(hash_algo, file_size, &root_hex).as_bytes(), &root_sig) {
         return Err("SIDECAR REJECTED: Invalid Ed25519 root signature!".into());
     }
@@ -269,4 +269,16 @@ pub fn parse_sidecar_str(text: &str) -> Result<SidecarVault, String> {
         return Err("SIDECAR REJECTED: Rebuilt Merkle root does not match signed root!".into());
     }
     Ok(SidecarVault { file_size, hash_algo, leaves_meta, levels, root, owner_pk, root_sig })
+}
+
+pub fn quick_sidecar_header(path: &Path) -> Result<(usize, String, [u8; 32]), String> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let (mut sz, mut root, mut pk) = (0usize, String::new(), String::new());
+    for line in text.lines().take(8) {
+        if let Some(v) = line.strip_prefix("file_size=") { sz = v.parse().map_err(|_| "bad sz")?; }
+        else if let Some(v) = line.strip_prefix("root=") { root = v.to_string(); }
+        else if let Some(v) = line.strip_prefix("owner_pk=") { pk = v.to_string(); }
+    }
+    let pk_arr: [u8; 32] = from_hex(&pk)?.try_into().map_err(|_| "bad pk")?;
+    Ok((sz, root, pk_arr))
 }

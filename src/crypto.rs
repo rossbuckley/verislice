@@ -3,6 +3,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 use ring::digest::{Context, SHA256, SHA512};
+use ring::rand::{SecureRandom, SystemRandom};
 use crate::parquet::LeafMeta;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -372,4 +373,16 @@ pub mod ed25519 {
         let mut bad = sig1; bad[10] ^= 1;
         assert!(!verify(&pk1, b"", &bad));
     }
+}
+
+pub fn generate_ed25519_seed() -> Result<[u8; 32], String> {
+    let rng = SystemRandom::new();
+    let mut seed = [0u8; 32];
+    rng.fill(&mut seed).map_err(|_| "CSPRNG failure".to_string())?;
+    Ok(seed)
+}
+
+pub fn load_seed_file(path: &std::path::Path) -> Result<[u8; 32], String> {
+    let hex = std::fs::read_to_string(path).map_err(|e| format!("read key file: {}", e))?;
+    from_hex(hex.trim())?.try_into().map_err(|_| "Key file must contain 32-byte hex seed".to_string())
 }
