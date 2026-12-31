@@ -1,0 +1,7 @@
+verislice
+*.vslice
+*.parquet
+*.safetensors
+verislice_audit.jsonl
+__pycache__/
+.DS_Store
